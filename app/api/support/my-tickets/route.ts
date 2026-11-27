@@ -1,29 +1,13 @@
 import { NextResponse } from 'next/server';
-import { headers } from 'next/headers';
 import { supabaseAdmin } from '@/lib/supabase';
-
-function extractWhopUserIdFromToken(token: string | null): string | null {
-  if (!token) return null;
-  try {
-    const parts = token.split('.');
-    if (parts.length < 2) return null;
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    return payload?.sub || payload?.user_id || payload?.userId || null;
-  } catch {
-    return null;
-  }
-}
 
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
-    const fallbackEmail = (searchParams.get('email') || '').trim().toLowerCase();
+    const email = (searchParams.get('email') || '').trim().toLowerCase();
+    const whopUserId = (searchParams.get('whopUserId') || '').trim();
 
-    const headersList = await headers();
-    const whopToken = headersList.get('x-whop-user-token');
-    const whopUserId = extractWhopUserIdFromToken(whopToken);
-
-    if (!whopUserId && !fallbackEmail) {
+    if (!whopUserId && !email) {
       return NextResponse.json({ ok: true, tickets: [] });
     }
 
@@ -35,16 +19,19 @@ export async function GET(req: Request) {
       .order('updated_at', { ascending: false })
       .limit(20);
 
-    if (whopUserId && fallbackEmail) {
-      query = query.or(`whop_user_id.eq.${whopUserId},student_email.ilike.${fallbackEmail}`);
+    if (whopUserId && email) {
+      query = query.or(`whop_user_id.eq.${whopUserId},student_email.ilike.%${email}%`);
     } else if (whopUserId) {
       query = query.eq('whop_user_id', whopUserId);
-    } else if (fallbackEmail) {
-      query = query.ilike('student_email', fallbackEmail);
+    } else {
+      query = query.ilike('student_email', `%${email}%`);
     }
 
     const { data: tickets, error } = await query;
-    if (error) throw error;
+    if (error) {
+      console.error('Supabase error en my-tickets:', error);
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
 
     const ticketList = tickets || [];
     const ticketIds = ticketList.map((t) => t.id);
