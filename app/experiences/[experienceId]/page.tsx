@@ -1,5 +1,6 @@
 'use client';
 
+import { MyTicketsPanel } from '@/components/MyTicketsPanel';
 import React, { useState, useEffect, use } from 'react';
 import AIChatBox from '@/components/AIChatBox';
 interface PageProps {
