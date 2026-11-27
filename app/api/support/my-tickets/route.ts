@@ -14,7 +14,7 @@ export async function GET(req: Request) {
     let query = supabaseAdmin
       .from('support_tickets')
       .select(
-        'id, ticket_number, program, category, status, subject, description, created_at, updated_at'
+        'id, ticket_number, student_name, program, category, status, subject, description, created_at, updated_at'
       )
       .order('updated_at', { ascending: false })
       .limit(20);
@@ -40,14 +40,24 @@ export async function GET(req: Request) {
     if (ticketIds.length > 0) {
       const { data: messages } = await supabaseAdmin
         .from('support_messages')
-        .select('id, ticket_id, sender_role, sender_name, body, created_at')
+        .select('id, ticket_id, author_type, author_id, body, created_at')
         .in('ticket_id', ticketIds)
         .eq('visibility', 'public')
         .order('created_at', { ascending: true });
 
       for (const msg of messages || []) {
         if (!messagesByTicket[msg.ticket_id]) messagesByTicket[msg.ticket_id] = [];
-        messagesByTicket[msg.ticket_id].push(msg);
+        const role = (msg.author_type || 'student').toLowerCase();
+        messagesByTicket[msg.ticket_id].push({
+          id: msg.id,
+          ticket_id: msg.ticket_id,
+          sender_role: role,
+          sender_name:
+            msg.author_id ||
+            (role === 'mentor' ? 'Equipo Pro Sales Training' : 'Alumno'),
+          body: msg.body,
+          created_at: msg.created_at,
+        });
       }
     }
 

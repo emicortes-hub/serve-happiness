@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server';
-import { getVerifiedWhopSession } from '@/lib/whop';
 import { supabaseAdmin } from '@/lib/supabase';
 import { processOutboxBatch } from '@/lib/queues/outbox';
 
@@ -9,81 +8,76 @@ export async function POST(
 ) {
   try {
     const { ticketId } = await context.params;
-    const session = await getVerifiedWhopSession(req.headers);
     const body = await req.json();
+    const messageText = (body?.message || '').trim();
 
-    const messageText = String(body?.message || '').trim();
-    const studentWhopId = session?.userId || body?.studentWhopId;
-
-    if (!messageText) {
-      return NextResponse.json({ ok: false, error: 'El mensaje no puede estar vacío' }, { status: 400 });
+    if (!ticketId || !messageText) {
+      return NextResponse.json({ ok: false, error: 'Mensaje vacío' }, { status: 400 });
     }
 
-    const { data: ticket, error: ticketErr } = await supabaseAdmin
+    const { data: ticket, error: tErr } = await supabaseAdmin
       .from('support_tickets')
       .select('*')
       .eq('id', ticketId)
       .single();
 
-    if (ticketErr || !ticket) {
+    if (tErr || !ticket) {
       return NextResponse.json({ ok: false, error: 'Ticket no encontrado' }, { status: 404 });
     }
 
-    if (studentWhopId && ticket.student_whop_id !== studentWhopId) {
-      return NextResponse.json({ ok: false, error: 'No autorizado' }, { status: 403 });
-    }
-
-    // 1. Insertar mensaje público del alumno
-    const { data: savedMsg, error: msgErr } = await supabaseAdmin
+    const { data: savedMsg, error: mErr } = await supabaseAdmin
       .from('support_messages')
       .insert({
         ticket_id: ticket.id,
-        tenant_id: ticket.tenant_id,
-        sender_role: 'student',
-        sender_name: ticket.student_name,
+        author_type: 'student',
+        author_id: ticket.student_name || ticket.student_email || 'Alumno',
+        channel: 'SERVE',
         visibility: 'public',
         body: messageText,
       })
       .select()
       .single();
 
-    if (msgErr) throw msgErr;
-
-    // 2. Si el ticket esperaba respuesta del alumno o estaba resuelto, reactivarlo
-    const nextStatus = ['WAITING_STUDENT', 'RESOLVED'].includes(ticket.status)
-      ? 'IN_PROGRESS'
-      : ticket.status;
-
-    if (nextStatus !== ticket.status) {
-      await supabaseAdmin
-        .from('support_tickets')
-        .update({ status: nextStatus, sync_status: 'PENDING' })
-        .eq('id', ticket.id);
+    if (mErr) {
+      console.error('Error insertando respuesta del alumno:', mErr);
+      return NextResponse.json({ ok: false, error: mErr.message }, { status: 500 });
     }
 
-    // 3. Encolar evento hacia GoHighLevel Conversations
-    await supabaseAdmin.from('integration_outbox').insert({
-      tenant_id: ticket.tenant_id,
-      aggregate_type: 'support_ticket',
-      aggregate_id: ticket.id,
-      event_type: 'ticket.message.added',
-      idempotency_key: `ticket.message.added:${savedMsg.id}`,
-      payload: {
-        ticket_number: ticket.ticket_number,
-        message_id: savedMsg.id,
-        message_body: messageText,
-      },
-      status: 'PENDING',
-    });
+    await supabaseAdmin
+      .from('support_tickets')
+      .update({
+        status: 'IN_PROGRESS',
+        sync_status: 'PENDING',
+      })
+      .eq('id', ticket.id);
 
-    // 4. Procesar outbox de inmediato
     try {
+      await supabaseAdmin.from('integration_outbox').insert({
+        tenant_id: ticket.tenant_id,
+        aggregate_type: 'support_ticket',
+        aggregate_id: ticket.id,
+        event_type: 'student.replied',
+        idempotency_key: `student.reply:${savedMsg.id}`,
+        payload: {
+          ticket_number: ticket.ticket_number,
+          message: messageText,
+        },
+        status: 'PENDING',
+      });
+
       await processOutboxBatch(5);
-    } catch (syncErr) {
-      console.error('Error sincronizando nuevo mensaje con GHL:', syncErr);
+    } catch (outboxErr) {
+      console.error('Aviso outbox en student reply:', outboxErr);
     }
 
-    return NextResponse.json({ ok: true, message: savedMsg, status: nextStatus });
+    return NextResponse.json({
+      ok: true,
+      message: {
+        ...savedMsg,
+        sender_role: 'student',
+        sender_name: ticket.student_name || 'Alumno',
+      },
+    });
   } catch (error: any) {
     console.error('Error en POST /api/support/tickets/[ticketId]/messages:', error);
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });

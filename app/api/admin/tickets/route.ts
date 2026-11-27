@@ -2,12 +2,26 @@ import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { processOutboxBatch } from '@/lib/queues/outbox';
 
+function normalizeMessage(msg: any, studentName = 'Alumno') {
+  const role = (msg.author_type || 'student').toLowerCase();
+  return {
+    ...msg,
+    sender_role: role,
+    sender_name:
+      msg.author_id ||
+      (role === 'mentor'
+        ? 'Equipo Pro Sales Training'
+        : role === 'system'
+        ? 'Sistema'
+        : studentName),
+  };
+}
+
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
     const companyId = searchParams.get('companyId') || '';
 
-    // 1. Obtener tenant asociado al companyId de Whop (o el tenant activo principal)
     let tenantQuery = supabaseAdmin.from('company_settings').select('*');
     if (companyId) {
       tenantQuery = tenantQuery.eq('whop_company_id', companyId);
@@ -15,7 +29,6 @@ export async function GET(req: Request) {
     const { data: tenants } = await tenantQuery.limit(1);
     const tenant = tenants?.[0] || null;
 
-    // 2. Obtener tickets ordenados por actualización reciente
     let ticketsQuery = supabaseAdmin
       .from('support_tickets')
       .select('*')
@@ -32,7 +45,6 @@ export async function GET(req: Request) {
     const ticketList = tickets || [];
     const ticketIds = ticketList.map((t) => t.id);
 
-    // 3. Obtener mensajes asociados a esos tickets
     let messagesByTicket: Record<string, any[]> = {};
     if (ticketIds.length > 0) {
       const { data: messages } = await supabaseAdmin
@@ -49,13 +61,11 @@ export async function GET(req: Request) {
       }
     }
 
-    // 4. Obtener conteo de eventos pendientes/fallidos en outbox
     const { count: outboxPendingCount } = await supabaseAdmin
       .from('integration_outbox')
       .select('*', { count: 'exact', head: true })
       .in('status', ['PENDING', 'FAILED']);
 
-    // 5. Calcular métricas KPI
     const stats = {
       total: ticketList.length,
       open: ticketList.filter((t) =>
@@ -70,7 +80,9 @@ export async function GET(req: Request) {
 
     const enrichedTickets = ticketList.map((t) => ({
       ...t,
-      messages: messagesByTicket[t.id] || [],
+      messages: (messagesByTicket[t.id] || []).map((m) =>
+        normalizeMessage(m, t.student_name)
+      ),
     }));
 
     return NextResponse.json({
@@ -90,16 +102,19 @@ export async function POST(req: Request) {
     const body = await req.json();
     const action = body?.action;
 
-    // Acción 1: Reprocesar cola de outbox manualmente
     if (action === 'process_outbox') {
       const result = await processOutboxBatch(20);
       return NextResponse.json({ ok: true, result });
     }
 
-    // Acción 2: Responder a un ticket desde el panel admin de Whop
     if (action === 'reply') {
-      const { ticketId, message, visibility = 'public', senderName = 'Equipo Pro Sales Training' } =
-        body;
+      const {
+        ticketId,
+        message,
+        visibility = 'public',
+        senderName = 'Equipo Pro Sales Training',
+      } = body;
+
       if (!ticketId || !message?.trim()) {
         return NextResponse.json({ ok: false, error: 'Faltan datos' }, { status: 400 });
       }
@@ -118,16 +133,19 @@ export async function POST(req: Request) {
         .from('support_messages')
         .insert({
           ticket_id: ticket.id,
-          tenant_id: ticket.tenant_id,
-          sender_role: 'mentor',
-          sender_name: senderName,
+          author_type: 'mentor',
+          author_id: senderName,
+          channel: 'SERVE',
           visibility: visibility === 'internal' ? 'internal' : 'public',
           body: message.trim(),
         })
         .select()
         .single();
 
-      if (mErr) throw mErr;
+      if (mErr) {
+        console.error('Error insertando support_messages:', mErr);
+        return NextResponse.json({ ok: false, error: mErr.message }, { status: 500 });
+      }
 
       if (visibility === 'public') {
         await supabaseAdmin
@@ -135,26 +153,31 @@ export async function POST(req: Request) {
           .update({ status: 'WAITING_STUDENT', sync_status: 'PENDING' })
           .eq('id', ticket.id);
 
-        await supabaseAdmin.from('integration_outbox').insert({
-          tenant_id: ticket.tenant_id,
-          aggregate_type: 'support_ticket',
-          aggregate_id: ticket.id,
-          event_type: 'ticket.status_changed',
-          idempotency_key: `admin.reply:${savedMsg.id}`,
-          payload: {
-            ticket_number: ticket.ticket_number,
-            status: 'WAITING_STUDENT',
-          },
-          status: 'PENDING',
-        });
-
-        await processOutboxBatch(5).catch(() => null);
+        try {
+          await supabaseAdmin.from('integration_outbox').insert({
+            tenant_id: ticket.tenant_id,
+            aggregate_type: 'support_ticket',
+            aggregate_id: ticket.id,
+            event_type: 'ticket.status_changed',
+            idempotency_key: `admin.reply:${savedMsg.id}`,
+            payload: {
+              ticket_number: ticket.ticket_number,
+              status: 'WAITING_STUDENT',
+            },
+            status: 'PENDING',
+          });
+          await processOutboxBatch(5);
+        } catch (outboxErr) {
+          console.error('Aviso outbox en reply:', outboxErr);
+        }
       }
 
-      return NextResponse.json({ ok: true, message: savedMsg });
+      return NextResponse.json({
+        ok: true,
+        message: normalizeMessage(savedMsg, ticket.student_name),
+      });
     }
 
-    // Acción 3: Cambiar estado manualmente desde el panel admin y sincronizar con GHL
     if (action === 'update_status') {
       const { ticketId, status } = body;
       if (!ticketId || !status) {
@@ -180,20 +203,23 @@ export async function POST(req: Request) {
         })
         .eq('id', ticket.id);
 
-      await supabaseAdmin.from('integration_outbox').insert({
-        tenant_id: ticket.tenant_id,
-        aggregate_type: 'support_ticket',
-        aggregate_id: ticket.id,
-        event_type: 'ticket.status_changed',
-        idempotency_key: `admin.status:${ticket.id}:${status}:${Date.now()}`,
-        payload: {
-          ticket_number: ticket.ticket_number,
-          status,
-        },
-        status: 'PENDING',
-      });
-
-      await processOutboxBatch(5).catch(() => null);
+      try {
+        await supabaseAdmin.from('integration_outbox').insert({
+          tenant_id: ticket.tenant_id,
+          aggregate_type: 'support_ticket',
+          aggregate_id: ticket.id,
+          event_type: 'ticket.status_changed',
+          idempotency_key: `admin.status:${ticket.id}:${status}:${Date.now()}`,
+          payload: {
+            ticket_number: ticket.ticket_number,
+            status,
+          },
+          status: 'PENDING',
+        });
+        await processOutboxBatch(5);
+      } catch (outboxErr) {
+        console.error('Aviso outbox en update_status:', outboxErr);
+      }
 
       return NextResponse.json({ ok: true, status });
     }
