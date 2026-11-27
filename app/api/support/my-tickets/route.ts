@@ -47,7 +47,8 @@ export async function GET(req: Request) {
 
       for (const msg of messages || []) {
         if (!messagesByTicket[msg.ticket_id]) messagesByTicket[msg.ticket_id] = [];
-        const role = (msg.author_type || 'student').toLowerCase();
+        const rawType = (msg.author_type || 'student').toLowerCase();
+        const role = rawType === 'agent' || rawType === 'mentor' ? 'mentor' : rawType;
         messagesByTicket[msg.ticket_id].push({
           id: msg.id,
           ticket_id: msg.ticket_id,
