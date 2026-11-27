@@ -119,18 +119,7 @@ export async function POST(req: Request) {
       if (!ticketId || !message?.trim()) {
         return NextResponse.json({ ok: false, error: 'Faltan datos' }, { status: 400 });
       }
-const { data: savedMsg, error: mErr } = await supabaseAdmin
-        .from('support_messages')
-        .insert({
-          ticket_id: ticket.id,
-          author_type: 'agent',
-          author_id: senderName,
-          channel: 'SERVE',
-          visibility: visibility === 'internal' ? 'internal' : 'public',
-          body: message.trim(),
-        })
-        .select()
-        .single();
+
       const { data: ticket, error: tErr } = await supabaseAdmin
         .from('support_tickets')
         .select('*')
@@ -145,7 +134,7 @@ const { data: savedMsg, error: mErr } = await supabaseAdmin
         .from('support_messages')
         .insert({
           ticket_id: ticket.id,
-          author_type: 'mentor',
+          author_type: 'agent',
           author_id: senderName,
           channel: 'SERVE',
           visibility: visibility === 'internal' ? 'internal' : 'public',
