@@ -38,20 +38,33 @@ const STATUS_BADGE: Record<string, { label: string; className: string }> = {
 
 export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
   const [tickets, setTickets] = useState<StudentTicket[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [emailInput, setEmailInput] = useState<string>('');
+  const [loading, setLoading] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [replyByTicket, setReplyByTicket] = useState<Record<string, string>>({});
   const [sendingId, setSendingId] = useState<string | null>(null);
 
-  const fetchMyTickets = async () => {
-    try {
-      const savedEmail =
-        studentEmail || (typeof window !== 'undefined' ? localStorage.getItem('pst_student_email') || '' : '');
-      const url = savedEmail
-        ? `/api/support/my-tickets?email=${encodeURIComponent(savedEmail)}`
-        : '/api/support/my-tickets';
+  const fetchMyTickets = async (targetEmail?: string) => {
+    const emailToUse = (
+      targetEmail ??
+      emailInput ??
+      studentEmail ??
+      (typeof window !== 'undefined' ? localStorage.getItem('pst_student_email') || '' : '')
+    )
+      .trim()
+      .toLowerCase();
 
-      const res = await fetch(url);
+    if (!emailToUse) {
+      setTickets([]);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('pst_student_email', emailToUse);
+      }
+      const res = await fetch(`/api/support/my-tickets?email=${encodeURIComponent(emailToUse)}`);
       const data = await res.json();
       if (data.ok) {
         setTickets(data.tickets || []);
@@ -65,7 +78,13 @@ export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
   };
 
   useEffect(() => {
-    fetchMyTickets();
+    const initial =
+      studentEmail ||
+      (typeof window !== 'undefined' ? localStorage.getItem('pst_student_email') || '' : '');
+    if (initial) {
+      setEmailInput(initial);
+      fetchMyTickets(initial);
+    }
   }, [studentEmail]);
 
   const handleReply = async (ticketId: string) => {
@@ -82,26 +101,18 @@ export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
       const data = await res.json();
       if (data.ok) {
         setReplyByTicket((prev) => ({ ...prev, [ticketId]: '' }));
-        await fetchMyTickets();
+        await fetchMyTickets(emailInput);
       }
     } finally {
       setSendingId(null);
     }
   };
 
-  if (loading) {
-    return (
-      <div className="rounded-2xl border border-slate-800 bg-[#0b1324] p-6 text-xs text-slate-400">
-        Cargando tus solicitudes...
-      </div>
-    );
-  }
-
   return (
-    <section className="rounded-2xl border border-slate-800 bg-[#0b1324] p-6 space-y-4">
-      <div className="flex items-center justify-between">
+    <section className="rounded-2xl border border-slate-800 bg-[#0b1324] p-6 space-y-4 mt-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white">
             02
           </span>
           <div>
@@ -111,18 +122,34 @@ export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={fetchMyTickets}
-          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            fetchMyTickets(emailInput);
+          }}
+          className="flex items-center gap-2"
         >
-          Actualizar
-        </button>
+          <input
+            type="email"
+            value={emailInput}
+            onChange={(e) => setEmailInput(e.target.value)}
+            placeholder="Tu correo en Whop..."
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-blue-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={loading}
+            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+          >
+            {loading ? 'Buscando...' : 'Consultar'}
+          </button>
+        </form>
       </div>
 
       {tickets.length === 0 ? (
         <div className="rounded-xl border border-slate-800/80 bg-slate-900/50 p-6 text-center text-xs text-slate-400">
-          Aún no tienes solicitudes registradas con tu cuenta.
+          Ingresa el correo con el que abriste tu solicitud para ver tus tickets y respuestas.
         </div>
       ) : (
         <div className="space-y-3">
