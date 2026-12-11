@@ -553,7 +553,7 @@ export default function AdminDashboardPage() {
         }
       `}</style>
 
-      {/* Blue Pro Sales Header */}
+   {/* Blue Pro Sales Header */}
       <div className="pst-header-band">
         <div className="pst-header-inner">
           <div>
@@ -561,9 +561,23 @@ export default function AdminDashboardPage() {
               <span className="pst-badge-brand">Pro Sales Training</span>
               <span className="pst-dot" />
               <h1 className="pst-title">Centro de Operaciones y Soporte</h1>
+              <span
+                style={{
+                  background: 'rgba(16, 185, 129, 0.18)',
+                  border: '1px solid rgba(52, 211, 153, 0.45)',
+                  color: '#a7f3d0',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  padding: '3px 9px',
+                  borderRadius: '999px',
+                  letterSpacing: '0.04em',
+                }}
+              >
+                SERVE • Producción
+              </span>
             </div>
             <p className="pst-subtitle">
-              Gestión académica y técnica • Sincronizado en tiempo real con GoHighLevel (PST | Support Operations)
+              Plataforma operativa impulsada por SERVE • Sincronizado en tiempo real con GoHighLevel (PST | Support Operations)
             </p>
           </div>
 

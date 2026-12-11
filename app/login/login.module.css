@@ -1,0 +1,253 @@
+
+.page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 24px;
+  position: relative;
+  overflow: hidden;
+  color: #f8fafc;
+  background-color: #0a0a0c;
+  color-scheme: dark;
+  font-family: system-ui, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.page::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse at 50% 0%,
+    rgba(212, 175, 55, 0.13),
+    transparent 65%
+  );
+  pointer-events: none;
+}
+
+.page::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    rgba(212, 175, 55, 0.08) 1px,
+    transparent 0
+  );
+  background-size: 40px 40px;
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.container {
+  width: 100%;
+  max-width: 440px;
+  position: relative;
+  z-index: 1;
+  text-align: center;
+}
+
+.badge {
+  display: inline-block;
+  padding: 7px 18px;
+  border: 1px solid rgba(212, 175, 55, 0.28);
+  border-radius: 99px;
+  background: rgba(212, 175, 55, 0.06);
+  color: #d4af37;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  line-height: 1.6;
+}
+
+.logo {
+  display: block;
+  width: 110px;
+  height: 110px;
+  object-fit: contain;
+  margin: 24px auto 16px;
+  filter: drop-shadow(
+    0 12px 25px rgba(212, 175, 55, 0.22)
+  );
+}
+
+.brand {
+  color: #c29b38;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.3em;
+  margin: 0 0 28px;
+}
+
+.card {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 32px;
+  border: 1px solid rgba(212, 175, 55, 0.22);
+  border-radius: 20px;
+  background: linear-gradient(
+    145deg,
+    #151411,
+    #101013 60%
+  );
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+  text-align: left;
+}
+
+.title {
+  font-size: 25px;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+  margin: 0 0 8px;
+}
+
+.subtitle {
+  font-size: 13px;
+  color: #92929d;
+  line-height: 1.6;
+  margin: 0 0 28px;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.field label {
+  color: #c7c7ce;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.field input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 14px 15px;
+  border: 1px solid #36332d;
+  border-radius: 10px;
+  background: #0a0a0c;
+  color: #f8fafc;
+  font: inherit;
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.field input::placeholder {
+  color: #65656e;
+}
+
+.field input:focus {
+  border-color: #d4af37;
+  box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.09);
+}
+
+.button {
+  width: 100%;
+  padding: 15px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(
+    135deg,
+    #e5c05b,
+    #b8860b
+  );
+  color: #0a0a0c;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(212, 175, 55, 0.18);
+  transition: transform 0.2s,
+    box-shadow 0.2s;
+}
+
+.button:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 30px rgba(212, 175, 55, 0.32);
+}
+
+.button:focus-visible {
+  outline: 2px solid #e5c05b;
+  outline-offset: 4px;
+}
+
+.button:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.security {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 24px;
+  color: #a78b46;
+  font-size: 11px;
+}
+
+.error {
+  padding: 12px;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.07);
+  color: #fca5a5;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.acronym {
+  margin: 28px 0 14px;
+  color: #c29b38;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  line-height: 1.8;
+}
+
+.footer {
+  color: #62626b;
+  font-size: 11px;
+}
+
+@media (max-width: 480px) {
+  .page {
+    padding: 24px 16px;
+  }
+
+  .card {
+    padding: 24px;
+  }
+
+  .title {
+    font-size: 22px;
+  }
+
+  .logo {
+    width: 90px;
+    height: 90px;
+  }
+
+  .field input {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button,
+  .field input {
+    transition: none;
+  }
+}

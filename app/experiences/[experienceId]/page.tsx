@@ -1,7 +1,7 @@
 'use client';
 
 import { MyTicketsPanel } from '@/components/MyTicketsPanel';
-import React, { useState, useEffect, use } from 'react';
+import React, { useState, useEffect, useRef, use } from 'react';
 import AIChatBox from '@/components/AIChatBox';
 
 interface PageProps {
@@ -76,6 +76,8 @@ export default function ProSalesTrainingExperience(props: PageProps) {
   const [whatsapp, setWhatsapp] = useState('');
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
+  const ticketRequestPending = useRef(false);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
   const [hasSubmitted, setHasSubmitted] = useState(false);
@@ -139,33 +141,52 @@ export default function ProSalesTrainingExperience(props: PageProps) {
     return 'Hemos registrado tu consulta comercial. Te sugerimos revisar las plantillas del repositorio de Pro Sales Training; si requieres apoyo de un mentor para una llamada próxima, pulsa "Escalar a Mentor Humano".';
   };
 
-  const notifyTelegram = async (
-    payloadType: 'ticket' | 'escalation' | 'resolved',
-    currentCode: string
-  ) => {
+  const handleTicketAction = async (type: 'escalation' | 'resolved') => {
+    if (!caseId || ticketRequestPending.current) return;
+
+    const isResolution = type === 'resolved';
+    const expectedStatus = isResolution ? 'RESOLVED' : 'ESCALATED';
+    ticketRequestPending.current = true;
+    setUpdatingStatus(true);
+
     try {
-      await fetch('/api/support/ticket', {
+      const response = await fetch('/api/support/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          caseId: currentCode,
-          name: name.trim(),
-          email: email.trim(),
-          whatsapp: whatsapp.trim(),
-          program,
-          message: message.trim(),
-          type: payloadType,
-        }),
+        body: JSON.stringify({ type, caseId }),
       });
-    } catch (e) {
-      console.error('Error al notificar a Telegram', e);
+      const data = await response.json();
+
+      if (
+        !response.ok ||
+        data?.ok !== true ||
+        data?.ticket?.ticket_number !== caseId ||
+        data?.ticket?.status !== expectedStatus
+      ) {
+        throw new Error('El servidor no confirmó el cambio de estado del ticket.');
+      }
+
+      setStatus(isResolution ? 'resolved' : 'escalated');
+      setRefreshTrigger((prev) => prev + 1);
+      showToast(isResolution ? 'Caso marcado como resuelto.' : 'Ticket transferido al equipo docente.');
+    } catch (error) {
+      console.error('Error actualizando ticket:', error);
+      showToast(
+        isResolution
+          ? 'No se pudo confirmar la resolución. Intenta de nuevo.'
+          : 'No se pudo confirmar el escalamiento. Intenta de nuevo.'
+      );
+    } finally {
+      ticketRequestPending.current = false;
+      setUpdatingStatus(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !email.trim() || !program || !message.trim() || submitting) return;
+    if (!name.trim() || !email.trim() || !program || !message.trim() || ticketRequestPending.current) return;
 
+    ticketRequestPending.current = true;
     setSubmitting(true);
     const cleanEmail = email.trim().toLowerCase();
 
@@ -174,7 +195,6 @@ export default function ProSalesTrainingExperience(props: PageProps) {
         localStorage.setItem('pst_student_email', cleanEmail);
       }
 
-      // 1. Crear ticket oficial en Supabase + GoHighLevel (SERVE Support 2.0)
       const res = await fetch('/api/support/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -191,9 +211,10 @@ export default function ProSalesTrainingExperience(props: PageProps) {
       });
 
       const data = await res.json();
-      const officialFolio =
-        data?.ticket?.ticket_number ||
-        'PST-' + Math.random().toString(36).slice(2, 7).toUpperCase();
+      const officialFolio = data?.ticket?.ticket_number;
+      if (!res.ok || data?.ok !== true || typeof officialFolio !== 'string' || !officialFolio.trim()) {
+        throw new Error('El servidor no confirmó el folio de la solicitud.');
+      }
 
       setCaseId(officialFolio);
       setSubmittedName(name.trim().split(/\s+/)[0]);
@@ -203,13 +224,12 @@ export default function ProSalesTrainingExperience(props: PageProps) {
       setHasSubmitted(true);
       setRefreshTrigger((prev) => prev + 1);
 
-      // 2. Notificar alerta en Telegram
-      await notifyTelegram('ticket', officialFolio);
       showToast(`Solicitud ${officialFolio} registrada con éxito.`);
     } catch (err) {
       console.error('Error creando ticket:', err);
       showToast('Error al registrar la solicitud. Intenta de nuevo.');
     } finally {
+      ticketRequestPending.current = false;
       setSubmitting(false);
     }
   };
@@ -812,7 +832,7 @@ export default function ProSalesTrainingExperience(props: PageProps) {
 
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={submitting || updatingStatus}
                   style={{
                     width: '100%',
                     border: 'none',
@@ -911,11 +931,8 @@ export default function ProSalesTrainingExperience(props: PageProps) {
                   <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
-                      onClick={() => {
-                        setStatus('resolved');
-                        notifyTelegram('resolved', caseId);
-                        showToast('Caso marcado como resuelto.');
-                      }}
+                      disabled={submitting || updatingStatus}
+                      onClick={() => handleTicketAction('resolved')}
                       style={{
                         backgroundColor: '#111d33',
                         border: '1px solid #1d2f4d',
@@ -931,11 +948,8 @@ export default function ProSalesTrainingExperience(props: PageProps) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setStatus('escalated');
-                        notifyTelegram('escalation', caseId);
-                        showToast('Ticket transferido al equipo docente.');
-                      }}
+                      disabled={submitting || updatingStatus}
+                      onClick={() => handleTicketAction('escalation')}
                       style={{
                         backgroundColor: '#111d33',
                         border: '1px solid #1d2f4d',
