@@ -5,6 +5,10 @@ import { syncGhlSupportOpportunity } from '@/lib/integrations/highlevel/opportun
 import { postInboundStudentMessageToGhl } from '@/lib/integrations/highlevel/conversations';
 
 export async function processOutboxBatch(limit = 10) {
+  if (process.env.GHL_OUTBOX_PAUSED !== 'false') {
+    console.info('[SERVE Outbox] Mantenimiento activo');
+    return { processed: 0, succeeded: 0, failed: 0 };
+  }
   const { data: events, error } = await supabaseAdmin
     .from('integration_outbox')
     .select('*')
@@ -125,7 +129,7 @@ export async function processOutboxBatch(limit = 10) {
         .eq('id', event.id);
 
       succeeded++;
-    } catch (err: any) {
+    } catch (err: unknown) {
       failed++;
       console.error('Fallo procesando outbox event:', event.id, err);
       const attemptCount = (event.attempts || 0) + 1;
@@ -134,7 +138,10 @@ export async function processOutboxBatch(limit = 10) {
         .from('integration_outbox')
         .update({
           status: attemptCount >= 5 ? 'DEAD_LETTER' : 'FAILED',
-          last_error: err?.message || 'Error desconocido sincronizando con GHL',
+          last_error:
+  err instanceof Error
+    ? err.message
+    : 'Error desconocido sincronizando con GHL',
         })
         .eq('id', event.id);
 
