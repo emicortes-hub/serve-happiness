@@ -41,23 +41,22 @@ export function MyTicketsPanel() {
   const [replyByTicket, setReplyByTicket] = useState<Record<string, string>>({});
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
 
   const fetchMyTickets = useCallback(async () => {
     setLoading(true);
-    setError('');
+    setLoadError('');
     try {
       const res = await supportFetch('/api/support/my-tickets');
       const data = await res.json();
       if (!res.ok || !data.ok) {
-        setTickets([]);
-        setError(data.error || 'No se pudieron cargar tus solicitudes.');
+        setLoadError(data.error || 'No se pudieron cargar tus solicitudes.');
         return;
       }
       setTickets(data.tickets || []);
       setExpandedId((current) => current ?? data.tickets?.[0]?.id ?? null);
     } catch {
-      setTickets([]);
-      setError('No se pudieron cargar tus solicitudes. Inténtalo de nuevo.');
+      setLoadError('No se pudieron cargar tus solicitudes. Inténtalo de nuevo.');
     } finally {
       setLoading(false);
     }
@@ -185,7 +184,39 @@ export function MyTicketsPanel() {
           {error}
         </p>
       )}
-      {tickets.length === 0 ? (
+      {loading ? (
+        <div
+          style={{
+            backgroundColor: '#081120',
+            border: '1px solid #16243d',
+            borderRadius: '11px',
+            padding: '20px',
+            textAlign: 'center',
+            fontSize: '12px',
+            color: '#8b9bb4',
+          }}
+        >
+          Cargando tus solicitudes…
+        </div>
+      ) : loadError ? (
+        <div
+          role="alert"
+          style={{
+            backgroundColor: '#081120',
+            border: '1px solid #7f1d1d',
+            borderRadius: '11px',
+            padding: '20px',
+            textAlign: 'center',
+            fontSize: '12px',
+            color: '#fca5a5',
+          }}
+        >
+          <p>{loadError}</p>
+          <button type="button" onClick={() => void fetchMyTickets()}>
+            Reintentar
+          </button>
+        </div>
+      ) : tickets.length === 0 ? (
         <div
           style={{
             backgroundColor: '#081120',
@@ -198,9 +229,7 @@ export function MyTicketsPanel() {
             lineHeight: 1.5,
           }}
         >
-          {loading
-            ? 'Cargando tus solicitudes…'
-            : 'No hay solicitudes vinculadas a esta sesión de Whop.'}
+          No hay solicitudes vinculadas a esta sesión de Whop.
         </div>
       ) : (
         <div style={{ display: 'grid', gap: '12px' }}>

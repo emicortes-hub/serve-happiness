@@ -91,7 +91,6 @@ export async function POST(
     .from('support_messages')
     .insert({
       ticket_id: ticket.id,
-      tenant_id: student.companyId,
       author_type: 'student',
       author_id: student.userId,
       channel: 'SERVE',

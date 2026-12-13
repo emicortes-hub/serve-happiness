@@ -4,11 +4,15 @@ import { syncGhlSupportTicketObject } from '@/lib/integrations/highlevel/objects
 import { syncGhlSupportOpportunity } from '@/lib/integrations/highlevel/opportunities';
 import { postInboundStudentMessageToGhl } from '@/lib/integrations/highlevel/conversations';
 
-export async function processOutboxBatch(limit = 10) {
-  if (
+export function isOutboxPaused() {
+  return (
     process.env.NODE_ENV === 'production' ||
     process.env.GHL_OUTBOX_PAUSED !== 'false'
-  ) {
+  );
+}
+
+export async function processOutboxBatch(limit = 10) {
+  if (isOutboxPaused()) {
     console.info('[SERVE Outbox] Mantenimiento activo');
     return { processed: 0, succeeded: 0, failed: 0 };
   }
@@ -151,7 +155,7 @@ export async function processOutboxBatch(limit = 10) {
       await supabaseAdmin
         .from('support_tickets')
         .update({
-          sync_status: 'ERROR',
+          sync_status: 'FAILED',
         })
         .eq('id', event.aggregate_id);
     }

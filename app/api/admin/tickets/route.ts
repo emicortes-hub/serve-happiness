@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireCompanyAccess, AuthError } from '@/lib/auth';
 import { supabaseAdmin } from '@/lib/supabase';
-import { processOutboxBatch } from '@/lib/queues/outbox';
+import { isOutboxPaused, processOutboxBatch } from '@/lib/queues/outbox';
 import {
   canTransitionStatus,
   TICKET_STATUSES,
@@ -80,10 +80,9 @@ export async function GET(req: Request) {
     const { data: messages, error: messagesError } = await supabaseAdmin
       .from('support_messages')
       .select(
-        'id, ticket_id, tenant_id, author_type, author_id, channel, visibility, body, created_at'
+        'id, ticket_id, author_type, author_id, channel, visibility, body, created_at'
       )
       .in('ticket_id', ticketIds)
-      .eq('tenant_id', companyId)
       .order('created_at', { ascending: true });
 
     if (messagesError) {
@@ -126,13 +125,14 @@ export async function GET(req: Request) {
     resolved: ticketList.filter((ticket) =>
       ['RESOLVED', 'CLOSED'].includes(ticket.status)
     ).length,
-    syncErrors: ticketList.filter((ticket) => ticket.sync_status === 'ERROR').length,
+    syncErrors: ticketList.filter((ticket) => ticket.sync_status === 'FAILED').length,
     outboxPending: outboxPendingCount || 0,
   };
 
   return NextResponse.json(
     {
       ok: true,
+      outboxPaused: isOutboxPaused(),
       tenant: access.tenant,
       staff: {
         id: access.user.id,
@@ -198,6 +198,16 @@ export async function POST(req: Request) {
         { status: 403, headers: privateHeaders }
       );
     }
+    if (isOutboxPaused()) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'La sincronización con GHL está en mantenimiento',
+          outboxPaused: true,
+        },
+        { status: 503, headers: privateHeaders }
+      );
+    }
     try {
       const result = await processOutboxBatch(20);
       return NextResponse.json(
@@ -258,7 +268,6 @@ export async function POST(req: Request) {
       .from('support_messages')
       .insert({
         ticket_id: ticket.id,
-        tenant_id: companyId,
         author_type: 'agent',
         author_id: access.staff.full_name || access.user.email || 'Equipo de soporte',
         channel: 'SERVE',
@@ -266,7 +275,7 @@ export async function POST(req: Request) {
         body: message,
       })
       .select(
-        'id, ticket_id, tenant_id, author_type, author_id, channel, visibility, body, created_at'
+        'id, ticket_id, author_type, author_id, channel, visibility, body, created_at'
       )
       .single();
 

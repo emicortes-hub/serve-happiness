@@ -113,7 +113,6 @@ export async function transitionSupportTicketStatus(params: {
 
   // Registrar auditoría en support_ticket_events
   const { error: eventError } = await supabaseAdmin.from('support_ticket_events').insert({
-    tenant_id: params.tenantId,
     ticket_id: ticket.id,
     actor_type: params.actorType,
     actor_id: params.actorId || null,

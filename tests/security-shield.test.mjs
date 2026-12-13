@@ -94,6 +94,190 @@ function createQueryMock(table, result, filters) {
   return query;
 }
 
+function createSchemaCheckedSupportDb(seed) {
+  const columns = {
+    support_tickets: new Set([
+      'id',
+      'tenant_id',
+      'student_whop_id',
+      'ticket_number',
+      'student_name',
+      'student_email',
+      'student_phone',
+      'program',
+      'category',
+      'status',
+      'subject',
+      'description',
+      'priority',
+      'resolution',
+      'sync_status',
+      'created_at',
+      'updated_at',
+      'resolved_at',
+      'assigned_to',
+      'ghl_contact_id',
+      'ghl_record_id',
+      'ghl_opportunity_id',
+      'ghl_conversation_id',
+    ]),
+    support_messages: new Set([
+      'id',
+      'ticket_id',
+      'author_type',
+      'author_id',
+      'channel',
+      'body',
+      'visibility',
+      'external_message_id',
+      'conversation_id',
+      'attachments',
+      'created_at',
+    ]),
+    integration_outbox: new Set([
+      'id',
+      'event_type',
+      'aggregate_id',
+      'payload',
+      'idempotency_key',
+      'status',
+      'attempts',
+      'next_attempt_at',
+      'locked_at',
+      'processed_at',
+      'last_error',
+      'created_at',
+      'tenant_id',
+      'aggregate_type',
+    ]),
+    support_ticket_events: new Set([
+      'id',
+      'ticket_id',
+      'actor_type',
+      'actor_id',
+      'event_type',
+      'payload',
+      'created_at',
+    ]),
+  };
+  const records = structuredClone(seed);
+  const operations = [];
+
+  function from(table) {
+    assert.ok(columns[table], `unknown table: ${table}`);
+    const queryState = { table, action: 'select', filters: [], selection: '*', order: null };
+    const query = {
+      select(selection = '*') {
+        queryState.selection = selection;
+        if (selection !== '*') {
+          for (const column of selection.split(',').map((value) => value.trim())) {
+            assert.ok(columns[table].has(column), `unknown ${table} column: ${column}`);
+          }
+        }
+        return query;
+      },
+      eq(column, value) {
+        assert.ok(columns[table].has(column), `unknown ${table} filter: ${column}`);
+        queryState.filters.push((row) => row[column] === value);
+        return query;
+      },
+      in(column, values) {
+        assert.ok(columns[table].has(column), `unknown ${table} filter: ${column}`);
+        queryState.filters.push((row) => values.includes(row[column]));
+        return query;
+      },
+      order(column, options) {
+        assert.ok(columns[table].has(column), `unknown ${table} order: ${column}`);
+        queryState.order = { column, ascending: options?.ascending !== false };
+        return query;
+      },
+      limit(value) {
+        queryState.limit = value;
+        return query;
+      },
+      insert(value) {
+        queryState.action = 'insert';
+        queryState.payload = Array.isArray(value) ? value : [value];
+        for (const row of queryState.payload) {
+          for (const column of Object.keys(row)) {
+            assert.ok(columns[table].has(column), `unknown ${table} insert column: ${column}`);
+          }
+          if (table === 'support_messages') {
+            assert.ok(['student', 'agent', 'AI', 'system'].includes(row.author_type));
+            assert.ok(['public', 'internal'].includes(row.visibility));
+          }
+        }
+        operations.push({ table, action: 'insert', rows: queryState.payload });
+        return query;
+      },
+      update(value) {
+        queryState.action = 'update';
+        queryState.payload = value;
+        for (const column of Object.keys(value)) {
+          assert.ok(columns[table].has(column), `unknown ${table} update column: ${column}`);
+        }
+        operations.push({ table, action: 'update', filters: queryState.filters });
+        return query;
+      },
+      maybeSingle: async () => execute(true),
+      single: async () => execute(true),
+      then(resolve, reject) {
+        return execute(false).then(resolve, reject);
+      },
+    };
+
+    function execute(single) {
+      let rows = records[table];
+      if (queryState.action === 'insert') {
+        rows = queryState.payload.map((row, index) => ({
+          id: `synthetic-message-${operations.length}-${index}`,
+          created_at: '2026-12-13T00:00:00.000Z',
+          ...row,
+        }));
+        records[table].push(...rows);
+      } else {
+        if (queryState.action === 'select') {
+          operations.push({
+            table,
+            action: 'select',
+            filters: queryState.filters,
+          });
+        }
+        rows = rows.filter((row) => queryState.filters.every((filter) => filter(row)));
+        if (queryState.action === 'update') {
+          for (const row of rows) Object.assign(row, queryState.payload);
+        }
+        if (queryState.order) {
+          const direction = queryState.order.ascending ? 1 : -1;
+          rows = [...rows].sort(
+            (left, right) =>
+              direction *
+              String(left[queryState.order.column]).localeCompare(
+                String(right[queryState.order.column])
+              )
+          );
+        }
+        if (queryState.limit !== undefined) rows = rows.slice(0, queryState.limit);
+      }
+
+      if (queryState.selection !== '*') {
+        const selected = new Set(
+          queryState.selection.split(',').map((value) => value.trim())
+        );
+        rows = rows.map((row) =>
+          Object.fromEntries(Object.entries(row).filter(([column]) => selected.has(column)))
+        );
+      }
+      const data = single ? rows[0] || null : rows;
+      return Promise.resolve({ data, error: null });
+    }
+
+    return query;
+  }
+
+  return { from, records, operations };
+}
+
 function signedWebhookRequest(payload, webhookId = 'msg_synthetic_event') {
   const rawBody = JSON.stringify(payload);
   const timestamp = String(Math.floor(Date.now() / 1000));
@@ -243,13 +427,14 @@ test('Whop persistence failures return an error and do not overwrite event histo
 
 test('GHL outbox stays paused without accessing the database', async () => {
   const { supabaseAdmin } = await import('../lib/supabase.ts');
-  const { processOutboxBatch } = await import('../lib/queues/outbox.ts');
+  const { isOutboxPaused, processOutboxBatch } = await import('../lib/queues/outbox.ts');
   const originalPaused = process.env.GHL_OUTBOX_PAUSED;
   const originalNodeEnv = process.env.NODE_ENV;
   const originalFrom = supabaseAdmin.from;
   let databaseCalls = 0;
   process.env.NODE_ENV = 'production';
   process.env.GHL_OUTBOX_PAUSED = 'false';
+  assert.equal(isOutboxPaused(), true);
   supabaseAdmin.from = () => {
     databaseCalls += 1;
     throw new Error('Unexpected database operation in test');
@@ -265,6 +450,356 @@ test('GHL outbox stays paused without accessing the database', async () => {
   } finally {
     process.env.GHL_OUTBOX_PAUSED = originalPaused;
     process.env.NODE_ENV = originalNodeEnv;
+    supabaseAdmin.from = originalFrom;
+  }
+});
+
+test('outbox maintenance state follows its fail-closed setting outside production', async () => {
+  const { isOutboxPaused } = await import('../lib/queues/outbox.ts');
+  const originalPaused = process.env.GHL_OUTBOX_PAUSED;
+  const originalNodeEnv = process.env.NODE_ENV;
+
+  try {
+    process.env.NODE_ENV = 'test';
+    delete process.env.GHL_OUTBOX_PAUSED;
+    assert.equal(isOutboxPaused(), true);
+    process.env.GHL_OUTBOX_PAUSED = 'true';
+    assert.equal(isOutboxPaused(), true);
+  } finally {
+    process.env.GHL_OUTBOX_PAUSED = originalPaused;
+    process.env.NODE_ENV = originalNodeEnv;
+  }
+});
+
+test('support message queries never address tenant_id and preserve ticket/visibility scoping', async () => {
+  const fs = await import('node:fs/promises');
+  const [adminRoute, studentRoute, studentMessageRoute, ticketService, outbox] = await Promise.all([
+    fs.readFile(new URL('../app/api/admin/tickets/route.ts', import.meta.url), 'utf8'),
+    fs.readFile(new URL('../app/api/support/my-tickets/route.ts', import.meta.url), 'utf8'),
+    fs.readFile(
+      new URL('../app/api/support/tickets/[ticketId]/messages/route.ts', import.meta.url),
+      'utf8'
+    ),
+    fs.readFile(new URL('../lib/support/ticket-service.ts', import.meta.url), 'utf8'),
+    fs.readFile(new URL('../lib/queues/outbox.ts', import.meta.url), 'utf8'),
+  ]);
+  const supportMessageColumns = new Set([
+    'id',
+    'ticket_id',
+    'author_type',
+    'author_id',
+    'channel',
+    'body',
+    'visibility',
+    'external_message_id',
+    'conversation_id',
+    'attachments',
+    'created_at',
+  ]);
+  const assertValidMessageColumns = (source, allowedColumns = supportMessageColumns) => {
+    const selectColumns = source.match(/\.select\(\s*'([^']+)'/);
+    if (selectColumns) {
+      for (const column of selectColumns[1].split(',').map((value) => value.trim())) {
+        assert.ok(allowedColumns.has(column), `unknown database column: ${column}`);
+      }
+    }
+    const insertColumns = source.match(/\.insert\(\s*\{([\s\S]*?)\}\s*\)/);
+    if (insertColumns) {
+      const baseIndent = insertColumns[1].match(/^\n( *)[a-z_]+\s*:/)?.[1]?.length ?? 0;
+      const topLevelKey = new RegExp(`^ {${baseIndent}}([a-z_]+)\\s*:`, 'gm');
+      for (const [, column] of insertColumns[1].matchAll(topLevelKey)) {
+        assert.ok(allowedColumns.has(column), `unknown database column: ${column}`);
+      }
+    }
+  };
+  const adminMessagesRead = adminRoute.slice(
+    adminRoute.indexOf(".from('support_messages')"),
+    adminRoute.indexOf('if (messagesError)')
+  );
+  const adminMessageInsert = adminRoute.slice(
+    adminRoute.indexOf(".from('support_messages')", adminRoute.indexOf('export async function POST')),
+    adminRoute.indexOf('.single()', adminRoute.indexOf('export async function POST'))
+  );
+  const studentMessagesRead = studentRoute.slice(
+    studentRoute.indexOf(".from('support_messages')"),
+    studentRoute.indexOf('if (messagesError)')
+  );
+  const studentMessageInsert = studentMessageRoute.slice(
+    studentMessageRoute.indexOf(".from('support_messages')"),
+    studentMessageRoute.indexOf('.single()')
+  );
+  for (const query of [
+    adminMessagesRead,
+    adminMessageInsert,
+    studentMessagesRead,
+    studentMessageInsert,
+  ]) {
+    assert.ok(query.length > 0);
+    assertValidMessageColumns(query);
+    assert.doesNotMatch(query, /\btenant_id\b/);
+  }
+  const eventInsert = ticketService.slice(
+    ticketService.indexOf(".from('support_ticket_events')"),
+    ticketService.indexOf('if (eventError)')
+  );
+  assert.ok(eventInsert.length > 0);
+  assertValidMessageColumns(
+    eventInsert,
+    new Set(['id', 'ticket_id', 'actor_type', 'actor_id', 'event_type', 'payload', 'created_at'])
+  );
+  assert.doesNotMatch(eventInsert, /\btenant_id\b/);
+  assert.match(outbox, /sync_status: 'FAILED'/);
+  assert.match(adminRoute, /ticket\.sync_status === 'FAILED'/);
+  assert.doesNotMatch(outbox, /sync_status: 'ERROR'/);
+  assert.match(adminRoute, /\.in\('ticket_id', ticketIds\)/);
+  assert.match(adminRoute, /requireCompanyAccess\(companyId\)/);
+  assert.match(adminRoute, /\.eq\('tenant_id', companyId\)/);
+  assert.doesNotMatch(
+    adminRoute.slice(adminRoute.indexOf(".from('support_messages')"), adminRoute.indexOf("if (messagesError)")),
+    /\btenant_id\b/
+  );
+  assert.match(adminRoute, /\.insert\(\s*\{[\s\S]*?ticket_id: ticket\.id,[\s\S]*?author_type: 'agent'/);
+  assert.match(studentRoute, /\.eq\('student_whop_id', student\.userId\)/);
+  assert.match(studentRoute, /\.eq\('tenant_id', student\.companyId\)/);
+  assert.match(studentRoute, /\.eq\('visibility', 'public'\)/);
+  assert.doesNotMatch(
+    studentRoute.slice(studentRoute.indexOf(".from('support_messages')"), studentRoute.indexOf('if (messagesError)')),
+    /\btenant_id\b/
+  );
+  assert.match(studentMessageRoute, /\.eq\('student_whop_id', student\.userId\)/);
+  assert.match(studentMessageRoute, /\.eq\('tenant_id', student\.companyId\)/);
+  assert.doesNotMatch(
+    studentMessageRoute.slice(
+      studentMessageRoute.indexOf(".from('support_messages')"),
+      studentMessageRoute.indexOf('if (messageError')
+    ),
+    /\btenant_id\b/
+  );
+});
+
+test('admin dashboard and student panel distinguish load failure from no tickets', async () => {
+  const fs = await import('node:fs/promises');
+  const [dashboard, studentPanel] = await Promise.all([
+    fs.readFile(new URL('../app/dashboard/[companyId]/page.tsx', import.meta.url), 'utf8'),
+    fs.readFile(new URL('../components/MyTicketsPanel.tsx', import.meta.url), 'utf8'),
+  ]);
+
+  assert.match(dashboard, /setLoadError\(data\.error/);
+  assert.match(dashboard, /dashboardLoaded \? stats\.total : '—'/);
+  assert.match(dashboard, /No se muestran datos porque falló la carga/);
+  assert.match(dashboard, /No hay tickets registrados para esta empresa/);
+  assert.match(dashboard, /Reintentar carga|Reintentar/);
+  assert.doesNotMatch(dashboard, /Sincronizado en tiempo real con GoHighLevel/);
+  assert.match(dashboard, /La cola permanece pausada/);
+  assert.match(dashboard, /outboxPaused !== false/);
+  assert.match(studentPanel, /: loadError \?/);
+  assert.match(studentPanel, /No hay solicitudes vinculadas a esta sesión de Whop/);
+  assert.match(studentPanel, /Reintentar/);
+});
+
+test('student reads only owned public messages across synthetic tenant and student boundaries', async () => {
+  const { supabaseAdmin } = await import('../lib/supabase.ts');
+  const originalFrom = supabaseAdmin.from;
+  const ownTicket = '00000000-0000-4000-8000-000000000001';
+  const otherStudentTicket = '00000000-0000-4000-8000-000000000002';
+  const otherTenantTicket = '00000000-0000-4000-8000-000000000003';
+  const database = createSchemaCheckedSupportDb({
+    support_tickets: [
+      {
+        id: ownTicket,
+        tenant_id: 'biz_jbDM2ID0GqGW3z',
+        student_whop_id: 'user_synthetic',
+        ticket_number: 'SYN-1',
+        student_name: 'Synthetic Student',
+        program: 'Synthetic Program',
+        category: 'Support',
+        status: 'IN_PROGRESS',
+        subject: 'Own request',
+        description: 'Synthetic description',
+        created_at: '2026-12-10T00:00:00.000Z',
+        updated_at: '2026-12-10T00:00:00.000Z',
+      },
+      {
+        id: otherStudentTicket,
+        tenant_id: 'biz_jbDM2ID0GqGW3z',
+        student_whop_id: 'user_other',
+        ticket_number: 'SYN-2',
+        student_name: 'Other Student',
+        program: 'Synthetic Program',
+        category: 'Support',
+        status: 'IN_PROGRESS',
+        subject: 'Other student request',
+        description: 'Synthetic description',
+        created_at: '2026-12-10T00:00:00.000Z',
+        updated_at: '2026-12-10T00:00:00.000Z',
+      },
+      {
+        id: otherTenantTicket,
+        tenant_id: 'biz_other',
+        student_whop_id: 'user_synthetic',
+        ticket_number: 'SYN-3',
+        student_name: 'Synthetic Student',
+        program: 'Synthetic Program',
+        category: 'Support',
+        status: 'IN_PROGRESS',
+        subject: 'Other tenant request',
+        description: 'Synthetic description',
+        created_at: '2026-12-10T00:00:00.000Z',
+        updated_at: '2026-12-10T00:00:00.000Z',
+      },
+    ],
+    support_messages: [
+      {
+        id: 'public-own',
+        ticket_id: ownTicket,
+        author_type: 'agent',
+        author_id: 'Synthetic Agent',
+        channel: 'SERVE',
+        visibility: 'public',
+        body: 'Visible reply',
+        created_at: '2026-12-11T00:00:00.000Z',
+      },
+      {
+        id: 'internal-own',
+        ticket_id: ownTicket,
+        author_type: 'agent',
+        author_id: 'Synthetic Agent',
+        channel: 'SERVE',
+        visibility: 'internal',
+        body: 'Internal note must not leak',
+        created_at: '2026-12-11T00:01:00.000Z',
+      },
+      {
+        id: 'public-other-student',
+        ticket_id: otherStudentTicket,
+        author_type: 'agent',
+        author_id: 'Synthetic Agent',
+        channel: 'SERVE',
+        visibility: 'public',
+        body: 'Other student reply',
+        created_at: '2026-12-11T00:02:00.000Z',
+      },
+      {
+        id: 'public-other-tenant',
+        ticket_id: otherTenantTicket,
+        author_type: 'agent',
+        author_id: 'Synthetic Agent',
+        channel: 'SERVE',
+        visibility: 'public',
+        body: 'Other tenant reply',
+        created_at: '2026-12-11T00:03:00.000Z',
+      },
+    ],
+    integration_outbox: [],
+  });
+  supabaseAdmin.from = database.from;
+
+  try {
+    await withWhopMocks(
+      { has_access: true, access_level: 'customer' },
+      async () => {
+        const { GET } = await import('../app/api/support/my-tickets/route.ts');
+        const token = await signedUserToken();
+        const response = await GET(
+          new Request('http://localhost/api/support/my-tickets', {
+            headers: { 'x-whop-user-token': token },
+          })
+        );
+        const body = await response.json();
+
+        assert.equal(response.status, 200);
+        assert.deepEqual(body.tickets.map((ticket) => ticket.id), [ownTicket]);
+        assert.deepEqual(body.tickets[0].messages.map((message) => message.id), [
+          'public-own',
+        ]);
+        assert.doesNotMatch(JSON.stringify(body), /Internal note must not leak|Other tenant|Other student/);
+        const messageRead = database.operations.find(
+          (operation) => operation.table === 'support_messages' && operation.action === 'select'
+        );
+        assert.ok(messageRead);
+      }
+    );
+  } finally {
+    supabaseAdmin.from = originalFrom;
+  }
+});
+
+test('student message insertion uses owned ticket_id and valid public message columns', async () => {
+  const { supabaseAdmin } = await import('../lib/supabase.ts');
+  const originalFrom = supabaseAdmin.from;
+  const ownTicket = '00000000-0000-4000-8000-000000000011';
+  const otherStudentTicket = '00000000-0000-4000-8000-000000000012';
+  const otherTenantTicket = '00000000-0000-4000-8000-000000000013';
+  const database = createSchemaCheckedSupportDb({
+    support_tickets: [
+      {
+        id: ownTicket,
+        tenant_id: 'biz_jbDM2ID0GqGW3z',
+        student_whop_id: 'user_synthetic',
+        ticket_number: 'SYN-11',
+        student_name: 'Synthetic Student',
+        status: 'IN_PROGRESS',
+      },
+      {
+        id: otherStudentTicket,
+        tenant_id: 'biz_jbDM2ID0GqGW3z',
+        student_whop_id: 'user_other',
+        ticket_number: 'SYN-12',
+        student_name: 'Other Student',
+        status: 'IN_PROGRESS',
+      },
+      {
+        id: otherTenantTicket,
+        tenant_id: 'biz_other',
+        student_whop_id: 'user_synthetic',
+        ticket_number: 'SYN-13',
+        student_name: 'Synthetic Student',
+        status: 'IN_PROGRESS',
+      },
+    ],
+    support_messages: [],
+    integration_outbox: [],
+  });
+  supabaseAdmin.from = database.from;
+
+  try {
+    await withWhopMocks(
+      { has_access: true, access_level: 'customer' },
+      async () => {
+        const { POST } = await import(
+          '../app/api/support/tickets/[ticketId]/messages/route.ts'
+        );
+        const token = await signedUserToken();
+        const post = (ticketId) =>
+          POST(
+            new Request(`http://localhost/api/support/tickets/${ticketId}/messages`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-whop-user-token': token,
+              },
+              body: JSON.stringify({ message: 'Synthetic student reply' }),
+            }),
+            { params: Promise.resolve({ ticketId }) }
+          );
+
+        const validResponse = await post(ownTicket);
+        assert.equal(validResponse.status, 200);
+        assert.equal(database.records.support_messages.length, 1);
+        assert.equal(database.records.support_messages[0].ticket_id, ownTicket);
+        assert.equal(database.records.support_messages[0].visibility, 'public');
+        assert.equal('tenant_id' in database.records.support_messages[0], false);
+        assert.equal(database.records.integration_outbox.length, 1);
+        assert.equal(database.records.integration_outbox[0].tenant_id, 'biz_jbDM2ID0GqGW3z');
+
+        for (const ticketId of [otherStudentTicket, otherTenantTicket]) {
+          const response = await post(ticketId);
+          assert.equal(response.status, 404);
+        }
+        assert.equal(database.records.support_messages.length, 1);
+      }
+    );
+  } finally {
     supabaseAdmin.from = originalFrom;
   }
 });

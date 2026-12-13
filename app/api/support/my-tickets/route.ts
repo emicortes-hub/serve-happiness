@@ -47,7 +47,6 @@ export async function GET(req: Request) {
       .from('support_messages')
       .select('id, ticket_id, author_type, author_id, body, created_at')
       .in('ticket_id', ticketIds)
-      .eq('tenant_id', student.companyId)
       .eq('visibility', 'public')
       .order('created_at', { ascending: true });
 

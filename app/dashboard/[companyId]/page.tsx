@@ -70,6 +70,9 @@ export default function AdminDashboardPage() {
     outboxPending: 0,
   });
   const [loading, setLoading] = useState(true);
+  const [dashboardLoaded, setDashboardLoaded] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [outboxPaused, setOutboxPaused] = useState<boolean | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
@@ -80,6 +83,9 @@ export default function AdminDashboardPage() {
   const [syncingOutbox, setSyncingOutbox] = useState(false);
 
   const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    setDashboardLoaded(false);
+    setLoadError('');
     try {
       const res = await fetch(`/api/admin/tickets?companyId=${encodeURIComponent(companyId)}`, {
         credentials: 'same-origin',
@@ -90,13 +96,17 @@ export default function AdminDashboardPage() {
         return;
       }
       const data = await res.json();
-      if (data.ok) {
-        setTickets(data.tickets || []);
-        setStats(data.stats);
-        setSelectedTicketId((current) => current ?? data.tickets?.[0]?.id ?? null);
+      if (!res.ok || !data.ok) {
+        setLoadError(data.error || 'No se pudieron cargar los tickets.');
+        return;
       }
-    } catch (err) {
-      console.error('Error cargando dashboard:', err);
+      setTickets(data.tickets || []);
+      setStats(data.stats);
+      setOutboxPaused(data.outboxPaused !== false);
+      setSelectedTicketId((current) => current ?? data.tickets?.[0]?.id ?? null);
+      setDashboardLoaded(true);
+    } catch {
+      setLoadError('No se pudieron cargar los tickets. Inténtalo de nuevo.');
     } finally {
       setLoading(false);
     }
@@ -186,6 +196,7 @@ export default function AdminDashboardPage() {
   };
 
   const handleProcessOutbox = async () => {
+    if (outboxPaused !== false || syncingOutbox || !dashboardLoaded) return;
     setSyncingOutbox(true);
     try {
       await fetch('/api/admin/tickets', {
@@ -574,49 +585,69 @@ export default function AdminDashboardPage() {
               <h1 className="pst-title">Centro de Operaciones y Soporte</h1>
             </div>
             <p className="pst-subtitle">
-              Gestión académica y técnica • Sincronizado en tiempo real con GoHighLevel (PST | Support Operations)
+              Gestión académica y técnica • Estado de sincronización de GoHighLevel (PST | Support Operations)
             </p>
           </div>
 
           <div className="pst-actions">
             <button
               onClick={handleProcessOutbox}
-              disabled={syncingOutbox}
+              disabled={
+                syncingOutbox || outboxPaused !== false || loading || !dashboardLoaded
+              }
               className="btn-header-ghost"
             >
-              {syncingOutbox
+              {!dashboardLoaded
+                ? 'Consultando estado de GHL...'
+                : outboxPaused
+                ? 'Sincronización en mantenimiento'
+                : syncingOutbox
                 ? 'Sincronizando GHL...'
-                : `Sincronizar Cola GHL (${stats.outboxPending})`}
+                : `Sincronizar Cola GHL (${dashboardLoaded ? stats.outboxPending : '—'})`}
             </button>
-            <button onClick={loadDashboard} className="btn-header-white">
-              Actualizar
+            <button onClick={() => void loadDashboard()} disabled={loading} className="btn-header-white">
+              {loading ? 'Cargando...' : 'Actualizar'}
             </button>
           </div>
         </div>
       </div>
 
       <div className="pst-container">
+        {dashboardLoaded && outboxPaused && (
+          <p role="status" style={{ color: '#92400e', background: '#fffbeb', padding: '12px 16px', borderRadius: 8 }}>
+            La sincronización con GHL está en mantenimiento. La cola permanece pausada.
+          </p>
+        )}
+        {loadError && (
+          <div role="alert" style={{ color: '#b91c1c', background: '#fef2f2', padding: '12px 16px', borderRadius: 8 }}>
+            {loadError}{' '}
+            <button onClick={() => void loadDashboard()} disabled={loading}>
+              Reintentar
+            </button>
+          </div>
+        )}
+
         {/* KPI Cards */}
         <div className="kpi-grid">
           <div className="kpi-card">
             <p className="kpi-label">Total Tickets</p>
-            <p className="kpi-value">{stats.total}</p>
+            <p className="kpi-value">{dashboardLoaded ? stats.total : '—'}</p>
           </div>
           <div className="kpi-card">
             <p className="kpi-label">Activos / En Curso</p>
-            <p className="kpi-value" style={{ color: '#2563eb' }}>{stats.open}</p>
+            <p className="kpi-value" style={{ color: '#2563eb' }}>{dashboardLoaded ? stats.open : '—'}</p>
           </div>
           <div className="kpi-card">
             <p className="kpi-label">Esperando Alumno</p>
-            <p className="kpi-value" style={{ color: '#059669' }}>{stats.waitingStudent}</p>
+            <p className="kpi-value" style={{ color: '#059669' }}>{dashboardLoaded ? stats.waitingStudent : '—'}</p>
           </div>
           <div className="kpi-card">
             <p className="kpi-label">Escalados</p>
-            <p className="kpi-value" style={{ color: '#e11d48' }}>{stats.escalated}</p>
+            <p className="kpi-value" style={{ color: '#e11d48' }}>{dashboardLoaded ? stats.escalated : '—'}</p>
           </div>
           <div className="kpi-card">
             <p className="kpi-label">Resueltos</p>
-            <p className="kpi-value" style={{ color: '#1e3a8a' }}>{stats.resolved}</p>
+            <p className="kpi-value" style={{ color: '#1e3a8a' }}>{dashboardLoaded ? stats.resolved : '—'}</p>
           </div>
           <div className="kpi-card">
             <p className="kpi-label">Errores Sync GHL</p>
@@ -624,7 +655,7 @@ export default function AdminDashboardPage() {
               className="kpi-value"
               style={{ color: stats.syncErrors > 0 ? '#e11d48' : '#059669' }}
             >
-              {stats.syncErrors}
+              {dashboardLoaded ? stats.syncErrors : '—'}
             </p>
           </div>
         </div>
@@ -663,13 +694,20 @@ export default function AdminDashboardPage() {
           <div style={{ textAlign: 'center', padding: '60px 0', color: '#1d4ed8', fontSize: 13, fontWeight: 600 }}>
             Cargando operaciones de Pro Sales Training...
           </div>
+        ) : loadError ? (
+          <div role="alert" style={{ textAlign: 'center', padding: '60px 0', color: '#b91c1c', fontSize: 13 }}>
+            No se muestran datos porque falló la carga.{' '}
+            <button onClick={() => void loadDashboard()}>Reintentar</button>
+          </div>
         ) : (
           <div className="split-grid">
             {/* Ticket List */}
             <div className="ticket-list">
               {filteredTickets.length === 0 ? (
                 <div className="kpi-card" style={{ textAlign: 'center', color: '#64748b', fontSize: 12 }}>
-                  No hay tickets que coincidan con este filtro.
+                  {tickets.length === 0
+                    ? 'No hay tickets registrados para esta empresa.'
+                    : 'No hay tickets que coincidan con este filtro.'}
                 </div>
               ) : (
                 filteredTickets.map((ticket) => {
@@ -714,7 +752,7 @@ export default function AdminDashboardPage() {
                             color:
                               ticket.sync_status === 'SYNCED'
                                 ? '#059669'
-                                : ticket.sync_status === 'ERROR'
+                                : ticket.sync_status === 'FAILED'
                                 ? '#e11d48'
                                 : '#d97706',
                           }}
