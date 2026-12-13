@@ -1,76 +1,96 @@
 import { NextResponse } from 'next/server';
+import { requireStudent, StudentAuthError } from '@/lib/auth-student';
 import { supabaseAdmin } from '@/lib/supabase';
 
+const privateHeaders = { 'Cache-Control': 'private, no-store' };
+
 export async function GET(req: Request) {
+  let student;
   try {
-    const { searchParams } = new URL(req.url);
-    const email = (searchParams.get('email') || '').trim().toLowerCase();
-    const whopUserId = (searchParams.get('whopUserId') || '').trim();
-
-    if (!whopUserId && !email) {
-      return NextResponse.json({ ok: true, tickets: [] });
-    }
-
-    let query = supabaseAdmin
-      .from('support_tickets')
-      .select(
-        'id, ticket_number, student_name, program, category, status, subject, description, created_at, updated_at'
-      )
-      .order('updated_at', { ascending: false })
-      .limit(20);
-
-    if (whopUserId && email) {
-      query = query.or(`whop_user_id.eq.${whopUserId},student_email.ilike.%${email}%`);
-    } else if (whopUserId) {
-      query = query.eq('whop_user_id', whopUserId);
-    } else {
-      query = query.ilike('student_email', `%${email}%`);
-    }
-
-    const { data: tickets, error } = await query;
-    if (error) {
-      console.error('Supabase error en my-tickets:', error);
-      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    }
-
-    const ticketList = tickets || [];
-    const ticketIds = ticketList.map((t) => t.id);
-
-    let messagesByTicket: Record<string, any[]> = {};
-    if (ticketIds.length > 0) {
-      const { data: messages } = await supabaseAdmin
-        .from('support_messages')
-        .select('id, ticket_id, author_type, author_id, body, created_at')
-        .in('ticket_id', ticketIds)
-        .eq('visibility', 'public')
-        .order('created_at', { ascending: true });
-
-      for (const msg of messages || []) {
-        if (!messagesByTicket[msg.ticket_id]) messagesByTicket[msg.ticket_id] = [];
-        const rawType = (msg.author_type || 'student').toLowerCase();
-        const role = rawType === 'agent' || rawType === 'mentor' ? 'mentor' : rawType;
-        messagesByTicket[msg.ticket_id].push({
-          id: msg.id,
-          ticket_id: msg.ticket_id,
-          sender_role: role,
-          sender_name:
-            msg.author_id ||
-            (role === 'mentor' ? 'Equipo Pro Sales Training' : 'Alumno'),
-          body: msg.body,
-          created_at: msg.created_at,
-        });
-      }
-    }
-
-    return NextResponse.json({
-      ok: true,
-      tickets: ticketList.map((t) => ({
-        ...t,
-        messages: messagesByTicket[t.id] || [],
-      })),
-    });
-  } catch (error: any) {
-    console.error('Error en GET /api/support/my-tickets:', error);
-    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    student = await requireStudent(req.headers);
+  } catch (error) {
+    const status = error instanceof StudentAuthError ? error.status : 503;
+    const message =
+      error instanceof StudentAuthError
+        ? error.message
+        : 'No se pudo verificar el acceso';
+    return NextResponse.json(
+      { ok: false, error: message },
+      { status, headers: privateHeaders }
+    );
   }
+
+  const { data: tickets, error } = await supabaseAdmin
+    .from('support_tickets')
+    .select(
+      'id, ticket_number, student_name, program, category, status, subject, description, created_at, updated_at'
+    )
+    .eq('tenant_id', student.companyId)
+    .eq('student_whop_id', student.userId)
+    .order('updated_at', { ascending: false })
+    .limit(20);
+
+  if (error) {
+    console.error('[SERVE Support] No se pudieron listar tickets del alumno');
+    return NextResponse.json(
+      { ok: false, error: 'No se pudieron cargar las solicitudes' },
+      { status: 500, headers: privateHeaders }
+    );
+  }
+
+  const ticketList = tickets || [];
+  const ticketIds = ticketList.map((ticket) => ticket.id);
+  const messagesByTicket: Record<string, Record<string, unknown>[]> = {};
+
+  if (ticketIds.length > 0) {
+    const { data: messages, error: messagesError } = await supabaseAdmin
+      .from('support_messages')
+      .select('id, ticket_id, author_type, author_id, body, created_at')
+      .in('ticket_id', ticketIds)
+      .eq('tenant_id', student.companyId)
+      .eq('visibility', 'public')
+      .order('created_at', { ascending: true });
+
+    if (messagesError) {
+      console.error('[SERVE Support] No se pudieron cargar mensajes');
+      return NextResponse.json(
+        { ok: false, error: 'No se pudieron cargar las respuestas' },
+        { status: 500, headers: privateHeaders }
+      );
+    }
+
+    for (const message of messages || []) {
+      const rawType =
+        typeof message.author_type === 'string'
+          ? message.author_type.toLowerCase()
+          : 'student';
+      const role = rawType === 'agent' || rawType === 'mentor' ? 'mentor' : rawType;
+      const ticketMessages = messagesByTicket[message.ticket_id] || [];
+      ticketMessages.push({
+        id: message.id,
+        ticket_id: message.ticket_id,
+        sender_role: role,
+        sender_name:
+          role === 'mentor'
+            ? message.author_id || 'Equipo Pro Sales Training'
+            : role === 'system'
+              ? 'Sistema'
+              : 'Tú',
+        body: message.body,
+        created_at: message.created_at,
+      });
+      messagesByTicket[message.ticket_id] = ticketMessages;
+    }
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      tickets: ticketList.map((ticket) => ({
+        ...ticket,
+        messages: messagesByTicket[ticket.id] || [],
+      })),
+    },
+    { headers: privateHeaders }
+  );
 }

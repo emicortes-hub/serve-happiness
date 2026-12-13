@@ -1,233 +1,394 @@
 import { NextResponse } from 'next/server';
+import { requireCompanyAccess, AuthError } from '@/lib/auth';
 import { supabaseAdmin } from '@/lib/supabase';
 import { processOutboxBatch } from '@/lib/queues/outbox';
+import {
+  canTransitionStatus,
+  TICKET_STATUSES,
+  type TicketStatus,
+} from '@/lib/support/ticket-validation';
 
-function normalizeMessage(msg: any, studentName = 'Alumno') {
-  const rawType = (msg.author_type || 'student').toLowerCase();
+const privateHeaders = { 'Cache-Control': 'private, no-store' };
+
+function authResponse(error: unknown) {
+  if (error instanceof AuthError) {
+    return NextResponse.json(
+      { ok: false, error: error.message },
+      { status: error.status, headers: privateHeaders }
+    );
+  }
+  console.error('[SERVE Admin] Error validando personal');
+  return NextResponse.json(
+    { ok: false, error: 'No se pudo verificar el acceso' },
+    { status: 503, headers: privateHeaders }
+  );
+}
+
+function normalizeMessage(
+  message: Record<string, unknown>,
+  studentName = 'Alumno'
+) {
+  const rawType =
+    typeof message.author_type === 'string'
+      ? message.author_type.toLowerCase()
+      : 'student';
   const role = rawType === 'agent' || rawType === 'mentor' ? 'mentor' : rawType;
   return {
-    ...msg,
+    ...message,
     sender_role: role,
     sender_name:
-      msg.author_id ||
+      message.author_id ||
       (role === 'mentor'
         ? 'Equipo Pro Sales Training'
         : role === 'system'
-        ? 'Sistema'
-        : studentName),
+          ? 'Sistema'
+          : studentName),
   };
 }
 
 export async function GET(req: Request) {
+  const companyId = new URL(req.url).searchParams.get('companyId') || '';
+  let access;
   try {
-    const { searchParams } = new URL(req.url);
-    const companyId = searchParams.get('companyId') || '';
-
-    let tenantQuery = supabaseAdmin.from('company_settings').select('*');
-    if (companyId) {
-      tenantQuery = tenantQuery.eq('whop_company_id', companyId);
-    }
-    const { data: tenants } = await tenantQuery.limit(1);
-    const tenant = tenants?.[0] || null;
-
-    let ticketsQuery = supabaseAdmin
-      .from('support_tickets')
-      .select('*')
-      .order('updated_at', { ascending: false })
-      .limit(100);
-
-    if (tenant?.id) {
-      ticketsQuery = ticketsQuery.eq('tenant_id', tenant.id);
-    }
-
-    const { data: tickets, error: ticketsErr } = await ticketsQuery;
-    if (ticketsErr) throw ticketsErr;
-
-    const ticketList = tickets || [];
-    const ticketIds = ticketList.map((t) => t.id);
-
-    let messagesByTicket: Record<string, any[]> = {};
-    if (ticketIds.length > 0) {
-      const { data: messages } = await supabaseAdmin
-        .from('support_messages')
-        .select('*')
-        .in('ticket_id', ticketIds)
-        .order('created_at', { ascending: true });
-
-      for (const msg of messages || []) {
-        if (!messagesByTicket[msg.ticket_id]) {
-          messagesByTicket[msg.ticket_id] = [];
-        }
-        messagesByTicket[msg.ticket_id].push(msg);
-      }
-    }
-
-    const { count: outboxPendingCount } = await supabaseAdmin
-      .from('integration_outbox')
-      .select('*', { count: 'exact', head: true })
-      .in('status', ['PENDING', 'FAILED']);
-
-    const stats = {
-      total: ticketList.length,
-      open: ticketList.filter((t) =>
-        ['NEW', 'IN_REVIEW', 'ASSIGNED', 'IN_PROGRESS'].includes(t.status)
-      ).length,
-      waitingStudent: ticketList.filter((t) => t.status === 'WAITING_STUDENT').length,
-      escalated: ticketList.filter((t) => t.status === 'ESCALATED').length,
-      resolved: ticketList.filter((t) => ['RESOLVED', 'CLOSED'].includes(t.status)).length,
-      syncErrors: ticketList.filter((t) => t.sync_status === 'ERROR').length,
-      outboxPending: outboxPendingCount || 0,
-    };
-
-    const enrichedTickets = ticketList.map((t) => ({
-      ...t,
-      messages: (messagesByTicket[t.id] || []).map((m) =>
-        normalizeMessage(m, t.student_name)
-      ),
-    }));
-
-    return NextResponse.json({
-      ok: true,
-      tenant,
-      stats,
-      tickets: enrichedTickets,
-    });
-  } catch (error: any) {
-    console.error('Error en GET /api/admin/tickets:', error);
-    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    access = await requireCompanyAccess(companyId);
+  } catch (error) {
+    return authResponse(error);
   }
+
+  const { data: tickets, error: ticketsError } = await supabaseAdmin
+    .from('support_tickets')
+    .select(
+      'id, tenant_id, ticket_number, student_whop_id, student_name, student_email, student_phone, program, category, subject, description, status, priority, resolution, sync_status, created_at, updated_at, resolved_at, assigned_to'
+    )
+    .eq('tenant_id', companyId)
+    .order('updated_at', { ascending: false })
+    .limit(100);
+
+  if (ticketsError) {
+    console.error('[SERVE Admin] No se pudieron cargar tickets');
+    return NextResponse.json(
+      { ok: false, error: 'No se pudieron cargar los tickets' },
+      { status: 500, headers: privateHeaders }
+    );
+  }
+
+  const ticketList = tickets || [];
+  const ticketIds = ticketList.map((ticket) => ticket.id);
+  const messagesByTicket: Record<string, Record<string, unknown>[]> = {};
+
+  if (ticketIds.length > 0) {
+    const { data: messages, error: messagesError } = await supabaseAdmin
+      .from('support_messages')
+      .select(
+        'id, ticket_id, tenant_id, author_type, author_id, channel, visibility, body, created_at'
+      )
+      .in('ticket_id', ticketIds)
+      .eq('tenant_id', companyId)
+      .order('created_at', { ascending: true });
+
+    if (messagesError) {
+      console.error('[SERVE Admin] No se pudieron cargar mensajes');
+      return NextResponse.json(
+        { ok: false, error: 'No se pudieron cargar los mensajes' },
+        { status: 500, headers: privateHeaders }
+      );
+    }
+
+    for (const message of messages || []) {
+      const ticketMessages = messagesByTicket[message.ticket_id] || [];
+      ticketMessages.push(message);
+      messagesByTicket[message.ticket_id] = ticketMessages;
+    }
+  }
+
+  const { count: outboxPendingCount, error: outboxError } = await supabaseAdmin
+    .from('integration_outbox')
+    .select('id', { count: 'exact', head: true })
+    .eq('tenant_id', companyId)
+    .in('status', ['PENDING', 'FAILED']);
+
+  if (outboxError) {
+    console.error('[SERVE Admin] No se pudo consultar Outbox');
+    return NextResponse.json(
+      { ok: false, error: 'No se pudo cargar el estado de sincronización' },
+      { status: 500, headers: privateHeaders }
+    );
+  }
+
+  const stats = {
+    total: ticketList.length,
+    open: ticketList.filter((ticket) =>
+      ['NEW', 'IN_REVIEW', 'ASSIGNED', 'IN_PROGRESS'].includes(ticket.status)
+    ).length,
+    waitingStudent: ticketList.filter((ticket) => ticket.status === 'WAITING_STUDENT')
+      .length,
+    escalated: ticketList.filter((ticket) => ticket.status === 'ESCALATED').length,
+    resolved: ticketList.filter((ticket) =>
+      ['RESOLVED', 'CLOSED'].includes(ticket.status)
+    ).length,
+    syncErrors: ticketList.filter((ticket) => ticket.sync_status === 'ERROR').length,
+    outboxPending: outboxPendingCount || 0,
+  };
+
+  return NextResponse.json(
+    {
+      ok: true,
+      tenant: access.tenant,
+      staff: {
+        id: access.user.id,
+        fullName: access.staff.full_name,
+        role: access.role,
+      },
+      stats,
+      tickets: ticketList.map((ticket) => ({
+        ...ticket,
+        messages: (messagesByTicket[ticket.id] || []).map((message) =>
+          normalizeMessage(message, ticket.student_name)
+        ),
+      })),
+    },
+    { headers: privateHeaders }
+  );
 }
 
 export async function POST(req: Request) {
+  let body: Record<string, unknown>;
   try {
-    const body = await req.json();
-    const action = body?.action;
+    const value: unknown = await req.json();
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return NextResponse.json(
+        { ok: false, error: 'Solicitud inválida' },
+        { status: 400, headers: privateHeaders }
+      );
+    }
+    body = value as Record<string, unknown>;
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Solicitud inválida' },
+      { status: 400, headers: privateHeaders }
+    );
+  }
 
-    if (action === 'process_outbox') {
+  const action = body.action;
+  const companyId =
+    typeof body.companyId === 'string' ? body.companyId.trim() : '';
+  if (!companyId) {
+    return NextResponse.json(
+      { ok: false, error: 'Empresa requerida' },
+      { status: 400, headers: privateHeaders }
+    );
+  }
+
+  let access;
+  try {
+    access = await requireCompanyAccess(
+      companyId,
+      action === 'update_status' || action === 'process_outbox'
+        ? ['admin']
+        : ['admin', 'mentor']
+    );
+  } catch (error) {
+    return authResponse(error);
+  }
+
+  if (action === 'process_outbox') {
+    if (!access.isSuperAdmin) {
+      return NextResponse.json(
+        { ok: false, error: 'Acceso denegado' },
+        { status: 403, headers: privateHeaders }
+      );
+    }
+    try {
       const result = await processOutboxBatch(20);
-      return NextResponse.json({ ok: true, result });
+      return NextResponse.json(
+        { ok: true, result },
+        { headers: privateHeaders }
+      );
+    } catch {
+      console.error('[SERVE Admin] Error procesando el Outbox');
+      return NextResponse.json(
+        { ok: false, error: 'No se pudo procesar la sincronización' },
+        { status: 500, headers: privateHeaders }
+      );
+    }
+  }
+
+  const ticketId = typeof body.ticketId === 'string' ? body.ticketId : '';
+  if (!ticketId) {
+    return NextResponse.json(
+      { ok: false, error: 'Ticket requerido' },
+      { status: 400, headers: privateHeaders }
+    );
+  }
+
+  const { data: ticket, error: ticketError } = await supabaseAdmin
+    .from('support_tickets')
+    .select(
+      'id, tenant_id, ticket_number, student_name, status'
+    )
+    .eq('id', ticketId)
+    .eq('tenant_id', companyId)
+    .maybeSingle();
+
+  if (ticketError) {
+    console.error('[SERVE Admin] Error consultando ticket');
+    return NextResponse.json(
+      { ok: false, error: 'No se pudo cargar el ticket' },
+      { status: 500, headers: privateHeaders }
+    );
+  }
+  if (!ticket) {
+    return NextResponse.json(
+      { ok: false, error: 'Ticket no encontrado' },
+      { status: 404, headers: privateHeaders }
+    );
+  }
+
+  if (action === 'reply') {
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    const visibility = body.visibility === 'internal' ? 'internal' : 'public';
+    if (!message || message.length > 10_000) {
+      return NextResponse.json(
+        { ok: false, error: 'Mensaje inválido' },
+        { status: 400, headers: privateHeaders }
+      );
     }
 
-    if (action === 'reply') {
-      const {
-        ticketId,
-        message,
-        visibility = 'public',
-        senderName = 'Equipo Pro Sales Training',
-      } = body;
+    const { data: savedMessage, error: messageError } = await supabaseAdmin
+      .from('support_messages')
+      .insert({
+        ticket_id: ticket.id,
+        tenant_id: companyId,
+        author_type: 'agent',
+        author_id: access.staff.full_name || access.user.email || 'Equipo de soporte',
+        channel: 'SERVE',
+        visibility,
+        body: message,
+      })
+      .select(
+        'id, ticket_id, tenant_id, author_type, author_id, channel, visibility, body, created_at'
+      )
+      .single();
 
-      if (!ticketId || !message?.trim()) {
-        return NextResponse.json({ ok: false, error: 'Faltan datos' }, { status: 400 });
-      }
+    if (messageError || !savedMessage) {
+      console.error('[SERVE Admin] No se pudo guardar respuesta');
+      return NextResponse.json(
+        { ok: false, error: 'No se pudo guardar la respuesta' },
+        { status: 500, headers: privateHeaders }
+      );
+    }
 
-      const { data: ticket, error: tErr } = await supabaseAdmin
+    if (visibility === 'public') {
+      const { error: updateError } = await supabaseAdmin
         .from('support_tickets')
-        .select('*')
-        .eq('id', ticketId)
-        .single();
+        .update({ status: 'WAITING_STUDENT', sync_status: 'PENDING' })
+        .eq('id', ticket.id)
+        .eq('tenant_id', companyId);
 
-      if (tErr || !ticket) {
-        return NextResponse.json({ ok: false, error: 'Ticket no encontrado' }, { status: 404 });
-      }
-
-      const { data: savedMsg, error: mErr } = await supabaseAdmin
-        .from('support_messages')
+      const { error: outboxError } = await supabaseAdmin
+        .from('integration_outbox')
         .insert({
-          ticket_id: ticket.id,
-          author_type: 'agent',
-          author_id: senderName,
-          channel: 'SERVE',
-          visibility: visibility === 'internal' ? 'internal' : 'public',
-          body: message.trim(),
-        })
-        .select()
-        .single();
-
-      if (mErr) {
-        console.error('Error insertando support_messages:', mErr);
-        return NextResponse.json({ ok: false, error: mErr.message }, { status: 500 });
-      }
-
-      if (visibility === 'public') {
-        await supabaseAdmin
-          .from('support_tickets')
-          .update({ status: 'WAITING_STUDENT', sync_status: 'PENDING' })
-          .eq('id', ticket.id);
-
-        try {
-          await supabaseAdmin.from('integration_outbox').insert({
-            tenant_id: ticket.tenant_id,
-            aggregate_type: 'support_ticket',
-            aggregate_id: ticket.id,
-            event_type: 'ticket.status_changed',
-            idempotency_key: `admin.reply:${savedMsg.id}`,
-            payload: {
-              ticket_number: ticket.ticket_number,
-              status: 'WAITING_STUDENT',
-            },
-            status: 'PENDING',
-          });
-          await processOutboxBatch(5);
-        } catch (outboxErr) {
-          console.error('Aviso outbox en reply:', outboxErr);
-        }
-      }
-
-      return NextResponse.json({
-        ok: true,
-        message: normalizeMessage(savedMsg, ticket.student_name),
-      });
-    }
-
-    if (action === 'update_status') {
-      const { ticketId, status } = body;
-      if (!ticketId || !status) {
-        return NextResponse.json({ ok: false, error: 'Faltan datos' }, { status: 400 });
-      }
-
-      const { data: ticket, error: tErr } = await supabaseAdmin
-        .from('support_tickets')
-        .select('*')
-        .eq('id', ticketId)
-        .single();
-
-      if (tErr || !ticket) {
-        return NextResponse.json({ ok: false, error: 'Ticket no encontrado' }, { status: 404 });
-      }
-
-      await supabaseAdmin
-        .from('support_tickets')
-        .update({
-          status,
-          sync_status: 'PENDING',
-          ...(status === 'RESOLVED' ? { resolved_at: new Date().toISOString() } : {}),
-        })
-        .eq('id', ticket.id);
-
-      try {
-        await supabaseAdmin.from('integration_outbox').insert({
-          tenant_id: ticket.tenant_id,
+          tenant_id: companyId,
           aggregate_type: 'support_ticket',
           aggregate_id: ticket.id,
           event_type: 'ticket.status_changed',
-          idempotency_key: `admin.status:${ticket.id}:${status}:${Date.now()}`,
+          idempotency_key: `admin.reply:${savedMessage.id}`,
           payload: {
             ticket_number: ticket.ticket_number,
-            status,
+            status: 'WAITING_STUDENT',
           },
           status: 'PENDING',
         });
-        await processOutboxBatch(5);
-      } catch (outboxErr) {
-        console.error('Aviso outbox en update_status:', outboxErr);
+
+      if (updateError || outboxError) {
+        console.error('[SERVE Admin] Error actualizando ticket o Outbox');
+        return NextResponse.json(
+          {
+            ok: true,
+            message: normalizeMessage(savedMessage, ticket.student_name),
+            warning: 'La respuesta se guardó, pero la sincronización está pendiente.',
+          },
+          { headers: privateHeaders }
+        );
       }
 
-      return NextResponse.json({ ok: true, status });
     }
 
-    return NextResponse.json({ ok: false, error: 'Acción no soportada' }, { status: 400 });
-  } catch (error: any) {
-    console.error('Error en POST /api/admin/tickets:', error);
-    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { ok: true, message: normalizeMessage(savedMessage, ticket.student_name) },
+      { headers: privateHeaders }
+    );
   }
+
+  if (action === 'update_status') {
+    const status =
+      typeof body.status === 'string' &&
+      TICKET_STATUSES.includes(body.status as TicketStatus)
+        ? (body.status as TicketStatus)
+        : null;
+    if (!status) {
+      return NextResponse.json(
+        { ok: false, error: 'Estado inválido' },
+        { status: 400, headers: privateHeaders }
+      );
+    }
+
+    if (
+      !canTransitionStatus(ticket.status as TicketStatus, status)
+    ) {
+      return NextResponse.json(
+        { ok: false, error: 'Transición de estado no permitida' },
+        { status: 409, headers: privateHeaders }
+      );
+    }
+
+    const { error: updateError } = await supabaseAdmin
+      .from('support_tickets')
+      .update({
+        status,
+        sync_status: 'PENDING',
+        ...(status === 'RESOLVED' ? { resolved_at: new Date().toISOString() } : {}),
+      })
+      .eq('id', ticket.id)
+      .eq('tenant_id', companyId);
+
+    if (updateError) {
+      console.error('[SERVE Admin] No se pudo actualizar estado');
+      return NextResponse.json(
+        { ok: false, error: 'No se pudo actualizar el estado' },
+        { status: 500, headers: privateHeaders }
+      );
+    }
+
+    const { error: outboxError } = await supabaseAdmin
+      .from('integration_outbox')
+      .insert({
+        tenant_id: companyId,
+        aggregate_type: 'support_ticket',
+        aggregate_id: ticket.id,
+        event_type: 'ticket.status_changed',
+        idempotency_key: `admin.status:${ticket.id}:${status}:${Date.now()}`,
+        payload: { ticket_number: ticket.ticket_number, status },
+        status: 'PENDING',
+      });
+
+    if (outboxError) {
+      console.error('[SERVE Admin] No se pudo encolar cambio de estado');
+      return NextResponse.json(
+        {
+          ok: true,
+          status,
+          warning: 'El estado cambió, pero la sincronización está pendiente.',
+        },
+        { headers: privateHeaders }
+      );
+    }
+
+    return NextResponse.json({ ok: true, status }, { headers: privateHeaders });
+  }
+
+  return NextResponse.json(
+    { ok: false, error: 'Acción no soportada' },
+    { status: 400, headers: privateHeaders }
+  );
 }

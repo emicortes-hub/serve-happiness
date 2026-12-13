@@ -3,6 +3,7 @@
 import { MyTicketsPanel } from '@/components/MyTicketsPanel';
 import React, { useState, useEffect, use } from 'react';
 import AIChatBox from '@/components/AIChatBox';
+import { supportFetch } from '@/lib/support/auth-fetch';
 
 interface PageProps {
   params: Promise<{ companyId?: string; experienceId?: string }>;
@@ -90,14 +91,17 @@ export default function ProSalesTrainingExperience(props: PageProps) {
   const [currentDay, setCurrentDay] = useState<number | null>(null);
 
   useEffect(() => {
-    try {
-      setUserTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
-      const savedEmail = localStorage.getItem('pst_student_email');
-      if (savedEmail) setEmail(savedEmail);
-    } catch {
-      setUserTimeZone('Local');
-    }
-    setCurrentDay(new Date().getDay());
+    const timer = window.setTimeout(() => {
+      try {
+        setUserTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
+        const savedEmail = localStorage.getItem('pst_student_email');
+        if (savedEmail) setEmail(savedEmail);
+      } catch {
+        setUserTimeZone('Local');
+      }
+      setCurrentDay(new Date().getDay());
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const toggleFaq = (idx: number) => {
@@ -139,26 +143,18 @@ export default function ProSalesTrainingExperience(props: PageProps) {
     return 'Hemos registrado tu consulta comercial. Te sugerimos revisar las plantillas del repositorio de Pro Sales Training; si requieres apoyo de un mentor para una llamada próxima, pulsa "Escalar a Mentor Humano".';
   };
 
-  const notifyTelegram = async (
-    payloadType: 'ticket' | 'escalation' | 'resolved',
-    currentCode: string
-  ) => {
-    try {
-      await fetch('/api/support/ticket', {
+  const updateTicketStatus = async (type: 'escalation' | 'resolved') => {
+    const response = await supportFetch('/api/support/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          caseId: currentCode,
-          name: name.trim(),
-          email: email.trim(),
-          whatsapp: whatsapp.trim(),
-          program,
-          message: message.trim(),
-          type: payloadType,
+          caseId,
+          type,
         }),
       });
-    } catch (e) {
-      console.error('Error al notificar a Telegram', e);
+    const result = await response.json();
+    if (!response.ok || !result.ok) {
+      throw new Error(result.error || 'No se pudo actualizar la solicitud');
     }
   };
 
@@ -170,12 +166,7 @@ export default function ProSalesTrainingExperience(props: PageProps) {
     const cleanEmail = email.trim().toLowerCase();
 
     try {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('pst_student_email', cleanEmail);
-      }
-
-      // 1. Crear ticket oficial en Supabase + GoHighLevel (SERVE Support 2.0)
-      const res = await fetch('/api/support/tickets', {
+      const res = await supportFetch('/api/support/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -191,9 +182,10 @@ export default function ProSalesTrainingExperience(props: PageProps) {
       });
 
       const data = await res.json();
-      const officialFolio =
-        data?.ticket?.ticket_number ||
-        'PST-' + Math.random().toString(36).slice(2, 7).toUpperCase();
+      const officialFolio = data?.ticket?.ticket_number;
+      if (!res.ok || !data?.ok || typeof officialFolio !== 'string') {
+        throw new Error(data?.error || 'No se pudo registrar la solicitud');
+      }
 
       setCaseId(officialFolio);
       setSubmittedName(name.trim().split(/\s+/)[0]);
@@ -202,9 +194,6 @@ export default function ProSalesTrainingExperience(props: PageProps) {
       setStatus('initial');
       setHasSubmitted(true);
       setRefreshTrigger((prev) => prev + 1);
-
-      // 2. Notificar alerta en Telegram
-      await notifyTelegram('ticket', officialFolio);
       showToast(`Solicitud ${officialFolio} registrada con éxito.`);
     } catch (err) {
       console.error('Error creando ticket:', err);
@@ -911,10 +900,14 @@ export default function ProSalesTrainingExperience(props: PageProps) {
                   <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
-                      onClick={() => {
-                        setStatus('resolved');
-                        notifyTelegram('resolved', caseId);
-                        showToast('Caso marcado como resuelto.');
+                      onClick={async () => {
+                        try {
+                          await updateTicketStatus('resolved');
+                          setStatus('resolved');
+                          showToast('Caso marcado como resuelto.');
+                        } catch {
+                          showToast('No se pudo actualizar la solicitud. Inténtalo de nuevo.');
+                        }
                       }}
                       style={{
                         backgroundColor: '#111d33',
@@ -931,10 +924,14 @@ export default function ProSalesTrainingExperience(props: PageProps) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setStatus('escalated');
-                        notifyTelegram('escalation', caseId);
-                        showToast('Ticket transferido al equipo docente.');
+                      onClick={async () => {
+                        try {
+                          await updateTicketStatus('escalation');
+                          setStatus('escalated');
+                          showToast('Ticket transferido al equipo docente.');
+                        } catch {
+                          showToast('No se pudo escalar el ticket. Inténtalo de nuevo.');
+                        }
                       }}
                       style={{
                         backgroundColor: '#111d33',
@@ -995,7 +992,7 @@ export default function ProSalesTrainingExperience(props: PageProps) {
             )}
 
             {/* 02 MIS SOLICITUDES (HISTORIAL Y RESPUESTAS EN VIVO) */}
-            <MyTicketsPanel key={refreshTrigger} studentEmail={email} />
+            <MyTicketsPanel key={refreshTrigger} />
           </section>
 
           {/* COLUMNA LATERAL + FAQ */}

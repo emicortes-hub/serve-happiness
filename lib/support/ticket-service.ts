@@ -13,6 +13,16 @@ export interface CreateTicketParams {
   description: string;
 }
 
+export function escapeTelegramHtml(value: string): string {
+  const entities: Record<string, string> = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+  };
+  return value.replace(/[&<>"]/g, (character) => entities[character]);
+}
+
 export async function createSupportTicket(params: CreateTicketParams) {
   const { data, error } = await supabaseAdmin.rpc('create_support_ticket_tx', {
     p_tenant_id: params.tenantId,
@@ -35,6 +45,8 @@ export async function createSupportTicket(params: CreateTicketParams) {
 
 export async function transitionSupportTicketStatus(params: {
   ticketIdentifier: string;
+  tenantId: string;
+  studentWhopId: string;
   nextStatus: TicketStatus;
   actorType: 'student' | 'agent' | 'AI' | 'system';
   actorId?: string | null;
@@ -45,7 +57,13 @@ export async function transitionSupportTicketStatus(params: {
     params.ticketIdentifier
   );
 
-  const query = supabaseAdmin.from('support_tickets').select('*');
+  const query = supabaseAdmin
+    .from('support_tickets')
+    .select(
+      'id, tenant_id, student_whop_id, ticket_number, student_name, student_email, student_phone, program, subject, description, status'
+    )
+    .eq('tenant_id', params.tenantId)
+    .eq('student_whop_id', params.studentWhopId);
   const { data: ticket, error: fetchError } = await (
     isUuid
       ? query.eq('id', params.ticketIdentifier)
@@ -62,7 +80,7 @@ export async function transitionSupportTicketStatus(params: {
   }
 
   const nowIso = new Date().toISOString();
-  const updatePayload: Record<string, any> = {
+  const updatePayload: Record<string, string> = {
     status: params.nextStatus,
     updated_at: nowIso,
   };
@@ -82,7 +100,11 @@ export async function transitionSupportTicketStatus(params: {
     .from('support_tickets')
     .update(updatePayload)
     .eq('id', ticket.id)
-    .select('*')
+    .eq('tenant_id', params.tenantId)
+    .eq('student_whop_id', params.studentWhopId)
+    .select(
+      'id, ticket_number, program, subject, description, status, student_name, student_email, student_phone, created_at, updated_at, resolved_at'
+    )
     .single();
 
   if (updateError || !updated) {
@@ -90,7 +112,8 @@ export async function transitionSupportTicketStatus(params: {
   }
 
   // Registrar auditoría en support_ticket_events
-  await supabaseAdmin.from('support_ticket_events').insert({
+  const { error: eventError } = await supabaseAdmin.from('support_ticket_events').insert({
+    tenant_id: params.tenantId,
     ticket_id: ticket.id,
     actor_type: params.actorType,
     actor_id: params.actorId || null,
@@ -101,15 +124,22 @@ export async function transitionSupportTicketStatus(params: {
       reason: params.reason || null,
     },
   });
+  if (eventError) {
+    throw new Error('Error registrando cambio de estado');
+  }
 
   // Encolar evento en Outbox si se escaló
   if (params.nextStatus === 'ESCALATED') {
-    await supabaseAdmin.from('integration_outbox').insert({
+    const { error: outboxError } = await supabaseAdmin.from('integration_outbox').insert({
+      tenant_id: params.tenantId,
       event_type: 'ticket.escalated',
       aggregate_id: ticket.id,
       payload: updated,
       idempotency_key: `ticket.escalated:${ticket.id}:${nowIso}`,
     });
+    if (outboxError) {
+      throw new Error('Error registrando escalación');
+    }
   }
 
   return updated;
@@ -148,17 +178,17 @@ export async function sendTelegramFallbackAlert(params: {
     const text = `
 ${header}
 
-<b>Folio:</b> <code>${params.ticketNumber}</code>
-<b>Alumno:</b> ${params.studentName}
-<b>Programa:</b> ${params.program || 'Consulta General'}
-<b>Correo:</b> <code>${params.studentEmail}</code>
-<b>WhatsApp:</b> <code>${params.studentPhone || 'No proporcionado'}</code>
+<b>Folio:</b> <code>${escapeTelegramHtml(params.ticketNumber)}</code>
+<b>Alumno:</b> ${escapeTelegramHtml(params.studentName)}
+<b>Programa:</b> ${escapeTelegramHtml(params.program || 'Consulta General')}
+<b>Correo:</b> <code>${escapeTelegramHtml(params.studentEmail)}</code>
+<b>WhatsApp:</b> <code>${escapeTelegramHtml(params.studentPhone || 'No proporcionado')}</code>
 
 <b>Consulta comercial:</b>
-<i>"${params.description}"</i>
+<i>"${escapeTelegramHtml(params.description)}"</i>
     `.trim();
 
-    const actionRow: any[] = [];
+    const actionRow: { text: string; url: string }[] = [];
     if (cleanPhone) {
       actionRow.push({
         text: '💬 Abrir WhatsApp',

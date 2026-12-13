@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { supportFetch } from '@/lib/support/auth-fetch';
 
 interface StudentMessage {
   id: string;
@@ -33,58 +34,41 @@ const STATUS_META: Record<string, { label: string; bg: string; color: string; bo
   CLOSED: { label: 'Cerrado', bg: 'rgba(51, 65, 85, 0.3)', color: '#94a3b8', border: '#334155' },
 };
 
-export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
+export function MyTicketsPanel() {
   const [tickets, setTickets] = useState<StudentTicket[]>([]);
-  const [emailInput, setEmailInput] = useState<string>('');
-  const [searchedEmail, setSearchedEmail] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [replyByTicket, setReplyByTicket] = useState<Record<string, string>>({});
   const [sendingId, setSendingId] = useState<string | null>(null);
+  const [error, setError] = useState('');
 
-  const fetchMyTickets = async (targetEmail?: string) => {
-    const emailToUse = (
-      targetEmail ??
-      emailInput ??
-      studentEmail ??
-      (typeof window !== 'undefined' ? localStorage.getItem('pst_student_email') || '' : '')
-    )
-      .trim()
-      .toLowerCase();
-
-    if (!emailToUse) {
-      setTickets([]);
-      return;
-    }
-
+  const fetchMyTickets = useCallback(async () => {
     setLoading(true);
-    setSearchedEmail(emailToUse);
+    setError('');
     try {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('pst_student_email', emailToUse);
-      }
-      const res = await fetch(`/api/support/my-tickets?email=${encodeURIComponent(emailToUse)}`);
+      const res = await supportFetch('/api/support/my-tickets');
       const data = await res.json();
-      if (data.ok) {
-        setTickets(data.tickets || []);
-        if (data.tickets?.length > 0 && !expandedId) {
-          setExpandedId(data.tickets[0].id);
-        }
+      if (!res.ok || !data.ok) {
+        setTickets([]);
+        setError(data.error || 'No se pudieron cargar tus solicitudes.');
+        return;
       }
+      setTickets(data.tickets || []);
+      setExpandedId((current) => current ?? data.tickets?.[0]?.id ?? null);
+    } catch {
+      setTickets([]);
+      setError('No se pudieron cargar tus solicitudes. Inténtalo de nuevo.');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    const initial =
-      studentEmail ||
-      (typeof window !== 'undefined' ? localStorage.getItem('pst_student_email') || '' : '');
-    if (initial) {
-      setEmailInput(initial);
-      fetchMyTickets(initial);
-    }
-  }, [studentEmail]);
+    const timer = window.setTimeout(() => {
+      void fetchMyTickets();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [fetchMyTickets]);
 
   const handleReply = async (ticketId: string) => {
     const text = (replyByTicket[ticketId] || '').trim();
@@ -92,16 +76,20 @@ export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
 
     setSendingId(ticketId);
     try {
-      const res = await fetch(`/api/support/tickets/${ticketId}/messages`, {
+      const res = await supportFetch(`/api/support/tickets/${ticketId}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, senderRole: 'student' }),
       });
       const data = await res.json();
-      if (data.ok) {
-        setReplyByTicket((prev) => ({ ...prev, [ticketId]: '' }));
-        await fetchMyTickets(emailInput);
+      if (!res.ok || !data.ok) {
+        setError(data.error || 'No se pudo enviar el mensaje.');
+        return;
       }
+      setReplyByTicket((prev) => ({ ...prev, [ticketId]: '' }));
+      await fetchMyTickets();
+    } catch {
+      setError('No se pudo enviar el mensaje. Inténtalo de nuevo.');
     } finally {
       setSendingId(null);
     }
@@ -171,51 +159,32 @@ export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
           </div>
         </div>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            fetchMyTickets(emailInput);
+        <button
+          type="button"
+          onClick={() => void fetchMyTickets()}
+          disabled={loading}
+          style={{
+            border: 'none',
+            background: 'linear-gradient(135deg, #0076f5 0%, #00a8ff 100%)',
+            color: '#ffffff',
+            padding: '10px 18px',
+            borderRadius: '10px',
+            fontWeight: 800,
+            fontSize: '12px',
+            cursor: loading ? 'not-allowed' : 'pointer',
+            opacity: loading ? 0.7 : 1,
           }}
-          style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', width: '100%' }}
         >
-          <input
-            type="email"
-            value={emailInput}
-            onChange={(e) => setEmailInput(e.target.value)}
-            placeholder="Correo con el que abriste tu ticket..."
-            style={{
-              flex: 1,
-              minWidth: '210px',
-              border: '1px solid #1a2a47',
-              borderRadius: '10px',
-              backgroundColor: '#081120',
-              padding: '10px 14px',
-              color: '#ffffff',
-              outline: 'none',
-              fontSize: '13px',
-            }}
-          />
-          <button
-            type="submit"
-            disabled={loading}
-            style={{
-              border: 'none',
-              background: 'linear-gradient(135deg, #0076f5 0%, #00a8ff 100%)',
-              color: '#ffffff',
-              padding: '10px 18px',
-              borderRadius: '10px',
-              fontWeight: 800,
-              fontSize: '12px',
-              cursor: loading ? 'not-allowed' : 'pointer',
-              opacity: loading ? 0.7 : 1,
-            }}
-          >
-            {loading ? 'Buscando…' : 'Consultar'}
-          </button>
-        </form>
+          {loading ? 'Cargando…' : 'Actualizar'}
+        </button>
       </div>
 
       {/* Lista de tickets */}
+      {error && (
+        <p role="alert" style={{ color: '#fca5a5', fontSize: '13px' }}>
+          {error}
+        </p>
+      )}
       {tickets.length === 0 ? (
         <div
           style={{
@@ -229,9 +198,9 @@ export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
             lineHeight: 1.5,
           }}
         >
-          {searchedEmail
-            ? `No encontramos solicitudes registradas con "${searchedEmail}". Verifica que sea exactamente el mismo correo que usaste en el formulario.`
-            : 'Ingresa el correo con el que abriste tu solicitud para ver tus tickets y respuestas.'}
+          {loading
+            ? 'Cargando tus solicitudes…'
+            : 'No hay solicitudes vinculadas a esta sesión de Whop.'}
         </div>
       ) : (
         <div style={{ display: 'grid', gap: '12px' }}>
@@ -400,6 +369,7 @@ export function MyTicketsPanel({ studentEmail }: { studentEmail?: string }) {
                       <div style={{ display: 'flex', gap: '8px', marginTop: '6px' }}>
                         <input
                           type="text"
+                          maxLength={10000}
                           value={replyByTicket[ticket.id] || ''}
                           onChange={(e) =>
                             setReplyByTicket((prev) => ({ ...prev, [ticket.id]: e.target.value }))

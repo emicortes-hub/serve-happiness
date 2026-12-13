@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 
 interface Message {
   role: 'user' | 'assistant';
@@ -44,7 +44,7 @@ export default function AIChatBox() {
     {
       role: 'assistant',
       content:
-        '¡Hola! Soy tu mentor táctico de ventas IA. Selecciona una objeción rápida o escribe lo que te dijo tu prospecto.',
+        'El asistente de IA está temporalmente pausado. Para recibir ayuda, envía tu solicitud mediante el formulario de soporte humano de esta página.',
     },
   ]);
   const [input, setInput] = useState('');
@@ -62,7 +62,7 @@ export default function AIChatBox() {
     }
   }, [messages, loading, isOpen]);
 
-  const executeSend = async (messageText: string) => {
+  const executeSend = useCallback(async (messageText: string) => {
     if (!messageText.trim() || loading) return;
 
     const userMsg = messageText.trim();
@@ -94,11 +94,11 @@ export default function AIChatBox() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [loading, messages]);
 
   useEffect(() => {
-    const handleGlobalTrigger = (e: any) => {
-      const prompt = e.detail?.prompt;
+    const handleGlobalTrigger = (event: Event) => {
+      const prompt = (event as CustomEvent<{ prompt?: string }>).detail?.prompt;
       setIsOpen(true);
       if (prompt) {
         setTimeout(() => executeSend(prompt), 150);
@@ -107,7 +107,7 @@ export default function AIChatBox() {
 
     window.addEventListener('open-ai-chat', handleGlobalTrigger);
     return () => window.removeEventListener('open-ai-chat', handleGlobalTrigger);
-  }, [messages, loading]);
+  }, [executeSend]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -245,7 +245,7 @@ export default function AIChatBox() {
                       }}
                     />
                     <p style={{ margin: 0, fontSize: '11.5px', color: '#fbbf24', fontWeight: 600 }}>
-                      Online <span style={{ color: '#94a3b8', fontWeight: 400 }}>• Mentor de Ventas</span>
+                      Soporte humano <span style={{ color: '#94a3b8', fontWeight: 400 }}>• IA pausada</span>
                     </p>
                   </div>
                 </div>

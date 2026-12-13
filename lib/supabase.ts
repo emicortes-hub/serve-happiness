@@ -1,3 +1,4 @@
+import 'server-only';
 import { createClient } from '@supabase/supabase-js';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
@@ -26,4 +27,3 @@ function createAdminClient() {
 }
 
 export const supabaseAdmin = createAdminClient();
-export const supabase = supabaseAdmin;

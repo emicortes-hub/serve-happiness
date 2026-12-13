@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useState, useMemo } from 'react';
-import { useParams } from 'next/navigation';
+import React, { useCallback, useEffect, useState, useMemo } from 'react';
+import { useParams, useRouter } from 'next/navigation';
 
 interface SupportMessage {
   id: string;
@@ -57,6 +57,7 @@ const STATUS_META: Record<string, { label: string; bg: string; color: string; bo
 export default function AdminDashboardPage() {
   const params = useParams<{ companyId: string }>();
   const companyId = params?.companyId || '';
+  const router = useRouter();
 
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [stats, setStats] = useState<DashboardStats>({
@@ -78,27 +79,35 @@ export default function AdminDashboardPage() {
   const [submitting, setSubmitting] = useState(false);
   const [syncingOutbox, setSyncingOutbox] = useState(false);
 
-  const loadDashboard = async () => {
+  const loadDashboard = useCallback(async () => {
     try {
-      const res = await fetch(`/api/admin/tickets?companyId=${encodeURIComponent(companyId)}`);
+      const res = await fetch(`/api/admin/tickets?companyId=${encodeURIComponent(companyId)}`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (res.status === 401) {
+        router.push(`/login?companyId=${encodeURIComponent(companyId)}`);
+        return;
+      }
       const data = await res.json();
       if (data.ok) {
         setTickets(data.tickets || []);
         setStats(data.stats);
-        if (!selectedTicketId && data.tickets?.length > 0) {
-          setSelectedTicketId(data.tickets[0].id);
-        }
+        setSelectedTicketId((current) => current ?? data.tickets?.[0]?.id ?? null);
       }
     } catch (err) {
       console.error('Error cargando dashboard:', err);
     } finally {
       setLoading(false);
     }
-  };
+  }, [companyId, router]);
 
   useEffect(() => {
-    loadDashboard();
-  }, [companyId]);
+    const timer = window.setTimeout(() => {
+      void loadDashboard();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadDashboard]);
 
   const filteredTickets = useMemo(() => {
     return tickets.filter((t) => {
@@ -138,6 +147,7 @@ export default function AdminDashboardPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'reply',
+          companyId,
           ticketId: selectedTicket.id,
           message: replyText.trim(),
           visibility: replyVisibility,
@@ -161,6 +171,7 @@ export default function AdminDashboardPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'update_status',
+          companyId,
           ticketId,
           status: newStatus,
         }),
@@ -180,7 +191,7 @@ export default function AdminDashboardPage() {
       await fetch('/api/admin/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'process_outbox' }),
+        body: JSON.stringify({ action: 'process_outbox', companyId }),
       });
       await loadDashboard();
     } finally {

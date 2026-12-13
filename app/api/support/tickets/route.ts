@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getVerifiedWhopSession } from '@/lib/whop';
+import { requireStudent, StudentAuthError } from '@/lib/auth-student';
 import { createTicketInputSchema } from '@/lib/support/ticket-validation';
 import {
   createSupportTicket,
@@ -7,97 +7,109 @@ import {
   transitionSupportTicketStatus,
 } from '@/lib/support/ticket-service';
 import { supabaseAdmin } from '@/lib/supabase';
-import { processOutboxBatch } from '@/lib/queues/outbox';
+
+const privateHeaders = { 'Cache-Control': 'private, no-store' };
+
+function authFailure(error: unknown) {
+  if (error instanceof StudentAuthError) {
+    return NextResponse.json(
+      { ok: false, error: error.message },
+      { status: error.status, headers: privateHeaders }
+    );
+  }
+  console.error('[SERVE Support] Error de autorización del alumno');
+  return NextResponse.json(
+    { ok: false, error: 'No se pudo verificar el acceso' },
+    { status: 503, headers: privateHeaders }
+  );
+}
 
 export async function GET(req: Request) {
+  let student;
   try {
-    const { searchParams } = new URL(req.url);
-    const session = await getVerifiedWhopSession(req.headers);
-    const studentWhopId = session?.userId || searchParams.get('studentWhopId');
-
-    if (!studentWhopId) {
-      return NextResponse.json({ ok: false, error: 'Identidad de alumno requerida' }, { status: 401 });
-    }
-
-    const { data, error } = await supabaseAdmin
-      .from('support_tickets')
-      .select(
-        'id, ticket_number, program, subject, description, status, priority, resolution, created_at, updated_at, resolved_at'
-      )
-      .eq('student_whop_id', studentWhopId)
-      .order('created_at', { ascending: false });
-
-    if (error) throw error;
-
-    return NextResponse.json({ ok: true, tickets: data || [] });
-  } catch (error: any) {
-    console.error('Error listando tickets:', error);
-    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    student = await requireStudent(req.headers);
+  } catch (error) {
+    return authFailure(error);
   }
+
+  const { data, error } = await supabaseAdmin
+    .from('support_tickets')
+    .select(
+      'id, ticket_number, program, subject, description, status, priority, resolution, created_at, updated_at, resolved_at'
+    )
+    .eq('tenant_id', student.companyId)
+    .eq('student_whop_id', student.userId)
+    .order('created_at', { ascending: false })
+    .limit(100);
+
+  if (error) {
+    console.error('[SERVE Support] No se pudieron listar tickets');
+    return NextResponse.json(
+      { ok: false, error: 'No se pudieron cargar las solicitudes' },
+      { status: 500, headers: privateHeaders }
+    );
+  }
+
+  return NextResponse.json(
+    { ok: true, tickets: data || [] },
+    { headers: privateHeaders }
+  );
 }
 
 export async function POST(req: Request) {
+  let student;
   try {
-    const rawBody = await req.json();
-    const parsed = createTicketInputSchema.safeParse(rawBody);
+    student = await requireStudent(req.headers);
+  } catch (error) {
+    return authFailure(error);
+  }
 
-    if (!parsed.success) {
-      console.warn('Validación 400 en /api/support/tickets:', parsed.error.flatten(), rawBody);
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Solicitud inválida' },
+      { status: 400, headers: privateHeaders }
+    );
+  }
+
+  const parsed = createTicketInputSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { ok: false, error: 'Datos de ticket inválidos' },
+      { status: 400, headers: privateHeaders }
+    );
+  }
+
+  const input = parsed.data;
+  const actionType = (input.type || 'create').toLowerCase();
+  const caseId = (input.caseId || input.case_id || '').trim();
+
+  if (actionType === 'escalation' || actionType === 'resolved') {
+    if (!caseId || caseId.length > 100) {
       return NextResponse.json(
-        { ok: false, error: 'Datos de ticket inválidos', details: parsed.error.flatten() },
-        { status: 400 }
+        { ok: false, error: 'Folio inválido' },
+        { status: 400, headers: privateHeaders }
       );
     }
-
-    const input = parsed.data;
-    const session = await getVerifiedWhopSession(req.headers);
-
-    const tenantId =
-      input.tenantId || input.companyId || input.company_id || 'biz_jbDM2ID0GqGW3z';
-    const experienceId = input.experienceId || input.experience_id || null;
-    const studentWhopId =
-      session?.userId ||
-      input.studentWhopId ||
-      input.whopUserId ||
-      input.student_whop_id ||
-      'unverified_guest';
-
-    const studentName = (input.studentName || input.name || input.user_name || 'Alumno').trim();
-    const studentEmail = (
-      input.studentEmail ||
-      input.email ||
-      input.user_email ||
-      'sin-correo@prosales.local'
-    ).trim();
-    const studentPhone = (input.studentPhone || input.whatsapp || '').trim() || null;
-    const program = (input.program || 'Consulta General').trim();
-    const description = (input.description || input.message || '').trim();
-    const subject = (input.subject || `${program} - ${studentName}`).trim();
-    const actionType = (input.type || 'create').toLowerCase();
-    const caseId = (input.caseId || input.case_id || '').trim();
-
-    // Acción sobre un ticket existente (escalación o resolución)
-    if (actionType === 'escalation' || actionType === 'resolved') {
-      if (!caseId) {
-        console.warn('Error 400: falta caseId para acción', actionType, rawBody);
-        return NextResponse.json(
-          { ok: false, error: 'Folio requerido para actualizar estado' },
-          { status: 400 }
-        );
-      }
-
+    try {
       const nextStatus = actionType === 'resolved' ? 'RESOLVED' : 'ESCALATED';
       const updated = await transitionSupportTicketStatus({
         ticketIdentifier: caseId,
+        tenantId: student.companyId,
+        studentWhopId: student.userId,
         nextStatus,
         actorType: 'student',
-        actorId: studentWhopId,
+        actorId: student.userId,
         reason:
-          actionType === 'escalation' ? 'Escalado por el alumno desde portal SERVE' : undefined,
+          actionType === 'escalation'
+            ? 'Escalado por el alumno desde portal SERVE'
+            : undefined,
       });
 
       await sendTelegramFallbackAlert({
-        tenantId,
+        tenantId: student.companyId,
         ticketNumber: updated.ticket_number,
         studentName: updated.student_name,
         studentEmail: updated.student_email,
@@ -107,22 +119,66 @@ export async function POST(req: Request) {
         type: actionType === 'resolved' ? 'resolved' : 'escalation',
       });
 
-      return NextResponse.json({ ok: true, ticket: updated, caseId: updated.ticket_number });
-    }
-
-    if (!description) {
-      console.warn('Error 400: descripción/mensaje vacío en ticket', rawBody);
       return NextResponse.json(
-        { ok: false, error: 'La descripción o mensaje es obligatorio' },
-        { status: 400 }
+        { ok: true, ticket: updated, caseId: updated.ticket_number },
+        { headers: privateHeaders }
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('no encontrado')) {
+        return NextResponse.json(
+          { ok: false, error: 'Ticket no encontrado' },
+          { status: 404, headers: privateHeaders }
+        );
+      }
+      console.error('[SERVE Support] No se pudo actualizar ticket');
+      return NextResponse.json(
+        { ok: false, error: 'No se pudo actualizar la solicitud' },
+        { status: 500, headers: privateHeaders }
       );
     }
+  }
 
-    // 1. Guardar atómicamente en Supabase (genera PST-2026-000001 + mensaje + evento + outbox)
+  if (actionType !== 'create') {
+    return NextResponse.json(
+      { ok: false, error: 'Acción no soportada' },
+      { status: 400, headers: privateHeaders }
+    );
+  }
+
+  const studentName = (input.studentName || input.name || input.user_name || '').trim();
+  const studentEmail = (
+    input.studentEmail ||
+    input.email ||
+    input.user_email ||
+    ''
+  ).trim().toLowerCase();
+  const studentPhone = (input.studentPhone || input.whatsapp || '').trim() || null;
+  const program = (input.program || 'Consulta General').trim();
+  const description = (input.description || input.message || '').trim();
+  const subject = (input.subject || `${program} - ${studentName}`).trim();
+
+  if (
+    !studentName ||
+    studentName.length > 120 ||
+    !studentEmail ||
+    studentEmail.length > 254 ||
+    !description ||
+    description.length > 10_000 ||
+    subject.length > 200 ||
+    program.length > 120 ||
+    (studentPhone && studentPhone.length > 40)
+  ) {
+    return NextResponse.json(
+      { ok: false, error: 'Datos de ticket inválidos' },
+      { status: 400, headers: privateHeaders }
+    );
+  }
+
+  try {
     const ticket = await createSupportTicket({
-      tenantId,
-      experienceId,
-      studentWhopId,
+      tenantId: student.companyId,
+      experienceId: student.experienceId,
+      studentWhopId: student.userId,
       studentName,
       studentEmail,
       studentPhone,
@@ -131,9 +187,8 @@ export async function POST(req: Request) {
       description,
     });
 
-    // 2. Disparar alerta no bloqueante a Telegram
     await sendTelegramFallbackAlert({
-      tenantId,
+      tenantId: student.companyId,
       ticketNumber: ticket.ticket_number,
       studentName: ticket.student_name,
       studentEmail: ticket.student_email,
@@ -142,21 +197,29 @@ export async function POST(req: Request) {
       description: ticket.description,
       type: 'create',
     });
-      // 3. Procesar cola hacia GoHighLevel de forma inmediata y segura
-    try {
-      await processOutboxBatch(5);
-    } catch (syncErr) {
-      console.error('Error sincronizando outbox con GoHighLevel:', syncErr);
-    }
 
-    return NextResponse.json({
-      ok: true,
-      ticket,
-      caseId: ticket.ticket_number,
-    });
-    
-  } catch (error: any) {
-    console.error('Error 500 en /api/support/tickets:', error);
-    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      {
+        ok: true,
+        ticket: {
+          id: ticket.id,
+          ticket_number: ticket.ticket_number,
+          program: ticket.program,
+          subject: ticket.subject,
+          description: ticket.description,
+          status: ticket.status,
+          created_at: ticket.created_at,
+          updated_at: ticket.updated_at,
+        },
+        caseId: ticket.ticket_number,
+      },
+      { headers: privateHeaders }
+    );
+  } catch {
+    console.error('[SERVE Support] No se pudo crear ticket');
+    return NextResponse.json(
+      { ok: false, error: 'No se pudo registrar la solicitud' },
+      { status: 500, headers: privateHeaders }
+    );
   }
 }

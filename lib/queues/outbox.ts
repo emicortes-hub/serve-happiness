@@ -5,7 +5,10 @@ import { syncGhlSupportOpportunity } from '@/lib/integrations/highlevel/opportun
 import { postInboundStudentMessageToGhl } from '@/lib/integrations/highlevel/conversations';
 
 export async function processOutboxBatch(limit = 10) {
-  if (process.env.GHL_OUTBOX_PAUSED !== 'false') {
+  if (
+    process.env.NODE_ENV === 'production' ||
+    process.env.GHL_OUTBOX_PAUSED !== 'false'
+  ) {
     console.info('[SERVE Outbox] Mantenimiento activo');
     return { processed: 0, succeeded: 0, failed: 0 };
   }
